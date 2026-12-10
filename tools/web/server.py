@@ -842,12 +842,29 @@ def _raise_if_cancelled(job_id):
             raise JobCancelled()
 
 
-def _link_video(source, target):
-    # Source and transcoded videos are immutable. Only link videos, never per-person caches.
+def _link_or_copy(source, target):
+    """Share published inputs. Never overwrite the contents of an existing hard link."""
     try:
         os.link(source, target)
+    except FileExistsError:
+        if os.path.samefile(source, target):
+            return
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(target)) as scratch:
+            replacement = os.path.join(scratch, "replacement")
+            _link_or_copy(source, replacement)
+            os.replace(replacement, target)
     except OSError:
-        shutil.copy2(source, target)
+        # A cross-volume link can fail before the OS checks whether target exists.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(target)) as scratch:
+            replacement = shutil.copy2(source, os.path.join(scratch, "replacement"))
+            os.replace(replacement, target)
+
+
+def _share_sam2_inputs(source, target):
+    # Mask/box files are published as a completed tree. Guard certificates are
+    # replaced atomically; transient certificate writes belong to their own job.
+    shutil.copytree(source, target, dirs_exist_ok=True, copy_function=_link_or_copy,
+                    ignore=shutil.ignore_patterns("*.tmp"))
 
 
 def _copy_person_thumbnail(directory, destination, person):
@@ -908,14 +925,14 @@ def _confirm_people(job_id, result, candidates, people, *, automatic):
             child_stage = os.path.join(staging, child["id"])
             sub_dir = os.path.join(child_stage, SUB)
             os.makedirs(sub_dir)
-            _link_video(os.path.join(directory, video), os.path.join(child_stage, video))
-            _link_video(os.path.join(directory, canonical), os.path.join(child_stage, canonical))
+            _link_or_copy(os.path.join(directory, video), os.path.join(child_stage, video))
+            _link_or_copy(os.path.join(directory, canonical), os.path.join(child_stage, canonical))
             _copy_person_thumbnail(directory, child_stage, candidate["index"])
             prepared_source = os.path.join(directory, SUB, "sam2_inputs")
             if os.path.isfile(os.path.join(prepared_source, "manifest.json")):
                 from flowhmr.utils.sam2_person_inputs import save_prepared_track
 
-                shutil.copytree(prepared_source, os.path.join(sub_dir, "sam2_inputs"))
+                _share_sam2_inputs(prepared_source, os.path.join(sub_dir, "sam2_inputs"))
                 with open(os.path.join(prepared_source, "manifest.json"), encoding="utf-8") as stream:
                     prepared_meta = json.load(stream)
                 save_prepared_track(os.path.join(sub_dir, f"{SUB}_bbox.npz"), result,
@@ -2220,7 +2237,7 @@ def api_rerun(job_id):
         if legacy_join:
             metadata["restore_fragments"] = src["track_fragments"]
     job = new_job(src["filename"], params, src["ext"], **metadata)
-    _link_video(input_video(job_id), input_video(job["id"]))
+    _link_or_copy(input_video(job_id), input_video(job["id"]))
     old_thumbnail = os.path.join(job_dir(job_id), "thumbnail.jpg")
     if os.path.isfile(old_thumbnail):
         shutil.copy2(old_thumbnail, os.path.join(job_dir(job["id"]), "thumbnail.jpg"))
@@ -2252,14 +2269,13 @@ def api_rerun(job_id):
             path = os.path.join(src_sub, name)
             if not name.startswith(skip) and os.path.isfile(path):
                 if name == f"{SUB}_30fps.mp4":
-                    _link_video(path, os.path.join(dst_sub, name))
+                    _link_or_copy(path, os.path.join(dst_sub, name))
                 else:
                     shutil.copy2(path, dst_sub)
         # The crossing cache only depends on the working video, not on detection
         # settings, and it is re-validated against that video before reuse.
         if params.get("crossing_opt") and os.path.isdir(os.path.join(src_sub, "sam2_inputs")):
-            shutil.copytree(os.path.join(src_sub, "sam2_inputs"),
-                            os.path.join(dst_sub, "sam2_inputs"), dirs_exist_ok=True)
+            _share_sam2_inputs(os.path.join(src_sub, "sam2_inputs"), os.path.join(dst_sub, "sam2_inputs"))
         person = src.get("selected_person")
         if person is not None and not reselect and os.path.isfile(os.path.join(dst_sub, f"{SUB}_bbox.npz")):
             _copy_person_thumbnail(job_dir(job_id), job_dir(job["id"]), person)

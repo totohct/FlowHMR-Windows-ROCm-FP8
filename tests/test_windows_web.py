@@ -121,6 +121,31 @@ class GroupedPeopleTest(unittest.TestCase):
 
 
 class PreparedPeopleTest(unittest.TestCase):
+    def test_cache_shares_masks_and_survives_replacement_and_deletion(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, member, rerun = (root / name for name in ("source", "member", "rerun"))
+            source.mkdir()
+            name = "object_1_masks.npy"
+            (source / name).write_bytes(b"packed mask")
+            (source / "guard.tmp").touch()
+            server._share_sam2_inputs(source, member)
+            server._share_sam2_inputs(member, rerun)
+            self.assertTrue(os.path.samefile(source / name, rerun / name))
+            self.assertFalse((member / "guard.tmp").exists())
+            server._share_sam2_inputs(source, member)
+            (root / "new").write_bytes(b"new mask")
+            os.replace(root / "new", source / name)
+            server._share_sam2_inputs(source, member)
+            self.assertTrue(os.path.samefile(source / name, member / name))
+            (member / name).unlink()
+            self.assertEqual((source / name).read_bytes(), b"new mask")
+            self.assertEqual((rerun / name).read_bytes(), b"packed mask")
+            with patch.object(os, "link", side_effect=OSError("cross-volume link")):
+                server._share_sam2_inputs(source, rerun)
+            self.assertFalse(os.path.samefile(source / name, rerun / name))
+            self.assertEqual((rerun / name).read_bytes(), b"new mask")
+
     def test_child_job_inherits_selected_identity_masks_and_body_boxes_without_inference(self):
         import numpy as np
         from flowhmr.utils.runtime_video_processing import TrackInfo, TrackingResult
