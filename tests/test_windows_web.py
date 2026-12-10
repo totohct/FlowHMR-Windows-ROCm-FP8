@@ -100,9 +100,10 @@ class GroupedPeopleTest(unittest.TestCase):
                     self.assertEqual(rejected.json["error_code"], error)
                 confirmed = client.post(route, json=dict(person_groups=[[0, 2]], validate_only=True))
                 self.assertEqual(confirmed.status_code, 200)
-                self.assertTrue(slot["grouping"])
+                self.assertEqual(confirmed.json, {"ok": True, "person": 0, "people": [0, 2]})
                 self.assertFalse(slot["event"].is_set())
                 self.assertIsNone(slot["people"])
+                self.assertFalse(slot.get("joined"))
 
                 submitted = client.post(route, json=dict(person_groups=[[0, 2], [1, 3]]))
                 self.assertEqual(submitted.status_code, 200)
