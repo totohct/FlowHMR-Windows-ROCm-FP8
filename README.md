@@ -1,10 +1,20 @@
-# FlowHMR-Windows
+# FlowHMR-Windows-ROCm-FP8
+
+> **致谢与分支说明**：本项目基于并完整致谢原作者维护的 **[xiaoerofficial021-collab/FlowHMR-Windows](https://github.com/xiaoerofficial021-collab/FlowHMR-Windows)**（Windows 桌面工作流与便携版）以及上游 **[flowhmr/flowhmr](https://github.com/flowhmr/flowhmr)**（Zhanke Wang 等人）。本分支在完全保留原版功能、界面与默认兼容性的前提下，补充了面向 **AMD RDNA4（ROCm 7.14 / `gfx1201`）的原生 FP8 + 纯 HIP 加速与 WDDM 显存溢出实时监控**。
 
 **简体中文** · [繁體中文](docs/readme/zh-TW.md) · [English](docs/readme/en.md) · [日本語](docs/readme/ja.md) · [한국어](docs/readme/ko.md) · [Русский](docs/readme/ru.md) · [Français](docs/readme/fr.md)
 
-**FlowHMR-Windows** 是一款在本机运行的视频动捕软件。导入普通视频后，可以选取一个或多个人物，重建他们的 3D 人体动作，同步预览并导出。动作重建采用 [FlowHMR](https://github.com/flowhmr/flowhmr) 上游模型；本仓库独立维护 Windows 便携版、模型与运行环境管理，以及从选人到导出的桌面工作流。
+**FlowHMR-Windows** 是一款在本机运行的视频动捕软件。导入普通视频后，可以选取一个或多个人物，重建他们的 3D 人体动作，同步预览并导出。动作重建采用 [FlowHMR](https://github.com/flowhmr/flowhmr) 上游模型；原仓库独立维护 Windows 便携版、模型与运行环境管理，以及从选人到导出的桌面工作流。
 
-**[下载 Windows 便携版](https://github.com/xiaoerofficial021-collab/FlowHMR-Windows/releases/latest/download/FlowHMR-Windows.zip)** · [查看发布说明](https://github.com/xiaoerofficial021-collab/FlowHMR-Windows/releases/latest) · [FlowHMR 论文](https://arxiv.org/abs/2610.03691)
+**[原版下载与发布说明（xiaoerofficial021-collab/FlowHMR-Windows）](https://github.com/xiaoerofficial021-collab/FlowHMR-Windows/releases/latest)** · **[本分支加速版 Release](https://github.com/totohct/FlowHMR-Windows-ROCm-FP8/releases/latest)** · [FlowHMR 论文](https://arxiv.org/abs/2610.03691)
+
+## 本分支新增：AMD RDNA4 原生 FP8 + 纯 HIP 加速与显存溢出监控
+
+- **原生 RDNA4 FP8（`float8_e4m3fn`）与纯 HIP 内核（`flowhmr/hip_kernels/`）**：通过 ROCm `hiprtc0714.dll` + `amdhip64_7.dll` 进程内即时编译并缓存 `.hsaco`，为 SAM 3D Body 的 DINOv3 主干提供 Wave32 RDNA4 WMMA FlashAttention-2、Wave32 持久化 LayerNorm/SwiGLU、零除法转置、向量化 RoPE、乒乓 `absmax`、无 FP64 的 OpenCV 位精确 GPU 仿射裁剪，以及纯 HIP 稀疏 MHR 运动学与蒙皮（LBS）核。
+- **管线与批处理优化**：优先使用 `h264_amf` 硬件转码、融合 FP16 YOLOX-L 检测、BF16 MMDiT ODE 缓存、VGGT 零磁盘跳帧读取、固定锁页内存（pinned RAM）异步 H2D 传输，并修复 16 GB 内存主机上自适应批处理回落到 `batch=1` 的问题及 `sam_hand_stride=2/4` 合并手部批处理。
+- **WDDM 显存溢出实时测量（`vram_monitor.py` / `windows_memory.py`）**：新增 DXGI WDDM 适配器预算查询、25 ms 后台轮询统计本地显存超预算溢出（`local_overflow`）与共享内存溢出（`shared_spill`），并在 CLI（`[vram:...]`）与 Web UI 进度条中实时展示。
+- **实测参考（RX 9070 XT / `gfx1201`，ROCm 7.14 Windows，`example.mp4` 151 帧，`sam_chunk_size=16`，固定机位）**：热启动总耗时 **`45.76 s` → `10.93 s`**（约 **4.19×**），SAM 特征提取 **`36.50 s` (`4.14 fps`) → `10.39 s` (`14.54 fps`)**，`0 MiB` 显存溢出；精度对比原版基线 `cos_body = 0.999917`、`cos_hand = 0.987967`、`MPJPE_22 = 4.613 mm`。
+- **兼容回退开关**：可随时通过环境变量 `FLOWHMR_FP8=0`（关闭 FP8）、`FLOWHMR_FLASH_ATTN=0`（回退 PyTorch SDPA）或 `FLOWHMR_HIP_KERNELS=0`（关闭自定义 HIP 内核）回退原版行为。
 
 ## v0.4.3 更新
 
