@@ -167,11 +167,18 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
     const help=$("retargetTutorialKeys");
     if(help)setText(help,keys);
   }
-  function drawCorrection() {
-    const id=activeIndex();
-    const rotation=valuesFor("rotations"),translation=canMove()?valuesFor("translations"):zero();
-    const enabled=correction.open && !ik && joint!=="root" && id>=0 && (rotation.some(Boolean)||translation.some(Boolean));
-    targetView.setCorrection(enabled?{id,values:{rotation,translation}}:null);
+  function drawCorrections() {
+    const values=new Map();
+    function add(id, rotation, translation) {
+      if(!bones[id])return;
+      const r=rotation??zero(), t=bones[id].movable?(translation??zero()):zero();
+      if(r.some(Boolean)||t.some(Boolean))values.set(id,{rotation:r,translation:t});
+    }
+    profile.map.forEach((id,j)=>add(id,profile.rotations[j],profile.translations[j]));
+    if(pending && !ik && joint!=="root" && !profile.map.includes(pending.id)) {
+      add(pending.id,pending.rotations,pending.translations);
+    }
+    targetView.setCorrections(values);
   }
   function pendingNeedsConfirm() {
     return !!pending && (!pending.recommended || offsets.some((group)=>pending[group].some(Boolean)));
@@ -290,6 +297,12 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
   }
   function pickBone(id) {
     if(busy||!eligible(id))return;
+    const mapped=profile.map.indexOf(id);
+    if(!ik && tab!=="body" && binding()>=0 && mapped!==joint && steps(tab).includes(mapped)) {
+      selectSlot(mapped,{section:tab,suggest:false});
+      canvas.focus({preventScroll:true});
+      return;
+    }
     targetView.endInspection();shortcutIssue=null;guideDone=false;mirrorStatus();
     if(pending?.id!==id)choose(id);
     sync();
@@ -507,7 +520,7 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
     liveRun?.abort();
     if(mapping){measurement=null;sync();}
     else {
-      drawCorrection();
+      drawCorrections();
       if(pending){presetControls();saveAvailability();return;}
     }
     if(!live || validate() || pendingNeedsConfirm())return;
@@ -577,7 +590,7 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
     }
     ({indices:targetIndices,needWrist}=targetView.set({tab,map:profile.map,
       suggested:tab==="body"?suggestedMap:currentSuggestions(),active:activeIndex(),eligible,busy}));
-    searchBones();refreshAxes();drawCorrection();details();navigation();presetControls();
+    searchBones();refreshAxes();drawCorrections();details();navigation();presetControls();
     const invalid=validate();
     // Missing joints are already shown in the guide. Surface actual conflicts
     // here without putting a large red error on an ordinary incomplete draft.
@@ -664,7 +677,6 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
 
   axes.replaceChildren();makeAxes();
   referenceSelect.value=referenceMode;correction.open=true;$("retargetIk").open=false;
-  correction.addEventListener("toggle",drawCorrection,opt);
   referenceSelect.addEventListener("change",()=>{referenceMode=referenceSelect.value;referenceView();},opt);
   search.value="";
   search.oninput=()=>{targetView.endInspection();searchBones();};

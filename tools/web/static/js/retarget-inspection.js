@@ -73,7 +73,7 @@ export function createBoneInspection(asset, surface) {
   const point=new Vector3(), shift=new Vector3(), parentRotation=new Quaternion(), cameraRotation=new Quaternion();
   const spin=new Quaternion(), euler=new Euler(0,0,0,"YXZ");
   const worldPositions=bones.map(()=>new Vector3()), originPositions=bones.map(()=>new Vector3()), affected=new Set();
-  let selection=null, width=0, height=0;
+  let selection=null, corrections=new Map(), width=0, height=0;
 
   function reset() {
     for(const {node,p,q,s} of base) {
@@ -101,34 +101,49 @@ export function createBoneInspection(asset, surface) {
     scene.updateMatrixWorld(true);
     collect(worldPositions);
     affected.clear();
-    for(let i=0;i<bones.length;i++) if(i===id || worldPositions[i].distanceToSquared(originPositions[i])>1e-10) affected.add(i);
+    for(let i=0;i<bones.length;i++) if(i===id || corrections.has(i) || worldPositions[i].distanceToSquared(originPositions[i])>1e-10) affected.add(i);
   }
   function collect(points) {
     for (let i=0;i<bones.length;i++) points[i].setFromMatrixPosition(bones[i].matrixWorld);
+  }
+  function applyCorrections() {
+    for(const [id,correction] of corrections)calibrate(bones[id],correction);
+  }
+  function restoreCorrections(id=-1,mode="correction") {
+    reset();
+    collect(originPositions);
+    if(corrections.size) {
+      applyCorrections();
+      follow(id,mode);
+    }
+    updatePositions(id);
   }
   return {
     align(basis, origin) {
       matrix.set(...basis.flatMap((axis)=>[...axis.toArray(),-axis.dot(origin)]),0,0,0,1);
       coordinates.matrix.copy(matrix);
       coordinates.matrixWorldNeedsUpdate=true;
+      if(selection || corrections.size) {
+        scene.updateMatrixWorld(true);
+        collect(worldPositions);
+      }
     },
-    begin(id, mode, correction=null) {
+    setCorrections(next) {
+      corrections=next;
+      restoreCorrections();
+    },
+    begin(id, mode) {
       const node=bones[id];
       if(!node)return false;
-      reset();collect(originPositions);
-      selection={id,mode,node,correction};
-      if(correction) {
-        calibrate(node,correction);
-        follow(id,mode);
-      }
-      updatePositions(id);
+      selection={id,mode,node};
+      restoreCorrections(id,mode);
       return true;
     },
     drag(x,y,camera,metresPerPixel) {
       if(!selection)return;
-      const {node,mode,id,correction}=selection;
+      const {node,mode,id}=selection;
       reset();
-      calibrate(node,correction);
+      applyCorrections();
       camera.getWorldQuaternion(cameraRotation);
       if(mode==="move") {
         // Translations are in the plane of the current camera, then expressed
@@ -146,7 +161,7 @@ export function createBoneInspection(asset, surface) {
       follow(id,mode);
       updatePositions(id);
     },
-    pose() { return selection ? {positions:worldPositions, affected} : null; },
+    pose() { return selection || corrections.size ? {positions:worldPositions, affected} : null; },
     drawSkin(camera,w,h,ratio) {
       renderer ??= openSkin();
       const nextWidth=Math.max(1,Math.round(w*ratio)),nextHeight=Math.max(1,Math.round(h*ratio));
@@ -157,8 +172,9 @@ export function createBoneInspection(asset, surface) {
       renderer.render(scene,camera);
     },
     end() {
-      if(selection)reset();
+      if(!selection)return;
       selection=null;
+      restoreCorrections();
     },
     dispose() {
       asset.releaseClone(mesh);

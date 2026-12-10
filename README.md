@@ -6,13 +6,18 @@
 
 **[下载 Windows 便携版](https://github.com/xiaoerofficial021-collab/FlowHMR-Windows/releases/latest/download/FlowHMR-Windows.zip)** · [查看发布说明](https://github.com/xiaoerofficial021-collab/FlowHMR-Windows/releases/latest) · [FlowHMR 论文](https://arxiv.org/abs/2610.03691)
 
-## v0.4.2 更新
+## v0.4.3 更新
 
-- **修复手部平滑。** 手部观测稀疏时只平滑有效观测，6D 旋转按正确布局写入；短动作不再报错。
-- **修复 PMX 手指重定向。** 目标手指按绑定姿态相对父级求解，VMD 写入与预览一致，手指不再扭转。
-- **补全运动修正组件。** 便携包内置原生 `motion_correction` 与 `rgbmocap_correction`，打包时校验运行时导入。
+- **手指校正预览。** 切换到另一根已绑定的手指关节后，蒙皮和骨架仍显示之前的调整。
+- **便携版升级。** 修复了旧版更新器下载后在暂存阶段报错的问题。
 
-[完整更新说明](docs/release-windows.md) · [上一版 v0.4.1](docs/release-windows-v0.4.1.md)
+[完整更新说明](docs/release-windows.md) · [上一版 v0.4.2](docs/release-windows-v0.4.2.md)
+
+## MMD 动作导出与可选 Blender 插件
+
+**直接导出 VMD**：动作生成后，在导出菜单选择 **MMD VMD**。可以导出通用 MMD 骨架的动作，也可以按当前预览的 PMX 角色导出。直接导出无需安装 Blender 插件。[VMD 导出说明](docs/retarget-export.md)
+
+**在 Blender 中重定向 FBX**：如果已经用 MMR 为角色生成了控制骨架，可按需下载旧版 **FlowHMR 2 MMR v1.3.1**。支持 Blender 3.6 及以上版本，在偏好设置中安装并启用 ZIP 后，从 3D 视图的 N 面板打开插件。[下载 Blender 重定向插件（ZIP）](https://github.com/xiaoerofficial021-collab/FlowHMR-Windows/releases/download/windows-v0.2.0/FlowHMR_2_MMR_v1.3.1.zip)
 
 ## 最低配置与支持设备
 

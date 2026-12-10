@@ -85,7 +85,7 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
   let visible = all, frameIds = all, handScope = false, handRoot = -1, tab = "body";
   const basisMatrix=new Matrix3();
   let viewKey, state, basis, origin, coords = [], shown = new Set(), inspection, probe, lastPointer;
-  let correction=null, correctionDirty=false, skinVisible=false;
+  let corrections=new Map(), correctionsDirty=false, skinVisible=false;
   let width = 1, height = 1, half = 1, drawFrame = 0, projected = [], faces = [], cones = false;
   let cursor = null, hot = -1, down = null, busy = false, manuallyMoved = false;
 
@@ -129,7 +129,6 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
     basisMatrix.set(...basis.flatMap((axis)=>axis.toArray()));
     origin = handScope ? points[s.wrist] : points[map[0]] ?? points[0] ?? new Vector3();
     inspection?.align(basis,origin);
-    if(correction)correctionDirty=true;
     coords = points.map((p) => {
       return p.clone().sub(origin).applyMatrix3(basisMatrix);
     });
@@ -264,10 +263,7 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
     context.clearRect(0, 0, width, height);
     camera.updateMatrixWorld();
     const pixel = new Vector3();
-    if(!probe && correctionDirty) {
-      correctionDirty=false;
-      if (!correction || !startVisual("correction",correction.id,correction.values)) inspection?.end();
-    }
+    if(!probe)applyCorrections();
     // Show the same skinned pose and selection in the two overlaid canvases.
     if(probe?.delta) {
       inspection.drag(...probe.delta,camera,2*half/height/camera.zoom);
@@ -371,7 +367,6 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
     probe=null;
     orbit.enabled=true;
     inspection.end();
-    correctionDirty=!!correction;
     delete host.dataset.inspecting;
     done();
     invalidate();
@@ -389,10 +384,16 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
     show(skin,skinVisible);
     invalidate();
   }
-  function startVisual(mode,id,values) {
+  function applyCorrections() {
+    if(!correctionsDirty)return;
+    correctionsDirty=false;
+    if(asset && basis && (inspection || corrections.size)) inspectionView().setCorrections(corrections);
+  }
+  function startVisual(mode,id) {
     if(!asset || !basis || !coords[id])return false;
     try {
-      return inspectionView().begin(id,mode,values);
+      applyCorrections();
+      return inspectionView().begin(id,mode);
     } catch {
       return false;
     }
@@ -401,10 +402,7 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
     endInspection();
     closeMenu();down=null;
     revealSelection();
-    if(!startVisual(mode,id,correction?.id===id ? correction.values : null)) {
-      if(correction) {correctionDirty=true;invalidate();}
-      return false;
-    }
+    if(!startVisual(mode,id))return false;
     // If started from the search list, re-anchor at the first motion inside
     // the canvas. This avoids a jump while moving the pointer to the rig.
     const p=lastPointer, box=canvas.getBoundingClientRect();
@@ -415,11 +413,10 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
     invalidate();
     return true;
   }
-  function setCorrection(next) {
-    const previous=correction;
-    correction=next;
-    if(!next && !previous)return;
-    correctionDirty=true;
+  function setCorrections(next) {
+    if(!next.size && !corrections.size)return;
+    corrections=next;
+    correctionsDirty=true;
     invalidate();
   }
 
@@ -597,7 +594,7 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
     setSkin,
     startInspection,
     endInspection,
-    setCorrection,
+    setCorrections,
     closeMenu,
   };
 }
