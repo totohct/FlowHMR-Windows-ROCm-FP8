@@ -28,6 +28,7 @@ MAX_RELEASE_NOTES = 12_000
 _VERSION = re.compile(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}")
 _CODE_DIRECTORIES = {"flowhmr", "tools", "third_party"}
 _SHARED_DIRECTORIES = {"assets", "configs", "data", "docs"}
+SOURCE_ONLY_DIRECTORIES = {".github", "tests"}
 _ROOT_FILES = {
     VERSION_FILE, ".gitignore", ".gitmodules", "app.py", "check-install.cmd", "download-models.cmd",
     "LICENSE", "README.md", "requirements-phc.txt", "requirements-windows.lock.txt",
@@ -125,8 +126,10 @@ def _archive_version(path):
         raise LocalUpdateError("invalid_zip") from error
 
 
-def _update_target(parts):
+def update_target(parts):
     """Keep runtime packages, models and user data outside the program transaction."""
+    if parts in (("FlowHMR.exe",), ("models", "README.md")):
+        return None  # The launcher is running, and the models folder belongs to the user.
     if len(parts) == 1 and parts[0] in _ROOT_FILES:
         return parts[0]
     if len(parts) > 1:
@@ -165,9 +168,12 @@ def stage_package(archive_path, destination, version, check):
             relative = "/".join(parts[1:])
             if relative in _REQUIRED:
                 required.add(relative)
-            if relative in ("FlowHMR.exe", "models/README.md"):
-                continue  # The launcher is running, and the models folder belongs to the user.
-            targets.add(_update_target(parts[1:]))
+            if len(parts) > 2 and parts[1] in SOURCE_ONLY_DIRECTORIES:
+                continue  # Older portable ZIPs included repository workflows and tests.
+            target = update_target(tuple(parts[1:]))
+            if target is None:
+                continue
+            targets.add(target)
             members.append((item, files.joinpath(*parts[1:])))
         if required != _REQUIRED:
             raise ValueError("Incomplete portable ZIP or missing update version")

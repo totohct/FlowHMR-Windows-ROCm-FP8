@@ -16,12 +16,12 @@ import zipfile
 if __package__:
     from .adapt_sam import adapt_sam
     from .desktop_runtime_build import adapt_winforms, stage_dotnet_runtime
-    from .desktop_update import PACKAGE, UPDATE_INFO, VERSION_FILE, read_version, release_version
+    from .desktop_update import PACKAGE, SOURCE_ONLY_DIRECTORIES, UPDATE_INFO, VERSION_FILE, read_version, release_version, update_target
     from .install_fbx import WHEEL_NAME as FBX_WHEEL_NAME, binding_from_wheel
 else:
     from adapt_sam import adapt_sam
     from desktop_runtime_build import adapt_winforms, stage_dotnet_runtime
-    from desktop_update import PACKAGE, UPDATE_INFO, VERSION_FILE, read_version, release_version
+    from desktop_update import PACKAGE, SOURCE_ONLY_DIRECTORIES, UPDATE_INFO, VERSION_FILE, read_version, release_version, update_target
     from install_fbx import WHEEL_NAME as FBX_WHEEL_NAME, binding_from_wheel
 
 
@@ -255,6 +255,16 @@ def build_source_assets(output):
                         "--output=" + str(output / "FlowHMR-Windows-Source.zip"), tree), cwd=ROOT, env=env, check=True)
 
 
+def write_portable_zip(stage, archive):
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as bundle:
+        for path in stage.rglob("*"):
+            relative = path.relative_to(stage)
+            if relative.parts[0] in SOURCE_ONLY_DIRECTORIES or not path.is_file():
+                continue
+            update_target(relative.parts)  # Reject files that would break an installed updater.
+            bundle.write(path, Path("FlowHMR") / relative)
+
+
 def pack_release(stage, output, ffmpeg_source):
     verify_runtime(stage / "runtime")
     if checksum(ffmpeg_source) != FFMPEG_SOURCE_SHA256:
@@ -267,15 +277,16 @@ def pack_release(stage, output, ffmpeg_source):
         work = Path(temporary)
         archive = work / ((PAYLOAD if bundle_cuda else "FlowHMR-Windows") + ".zip")
         seven_zip = shutil.which("7z") or Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "7-Zip/7z.exe"
-        if bundle_cuda and Path(seven_zip).is_file():
+        if not bundle_cuda:
+            write_portable_zip(stage, archive)
+        elif Path(seven_zip).is_file():
             subprocess.run((str(seven_zip), "a", "-tzip", "-mm=Deflate", "-mx=3", "-mmt=on", "-bso0",
                             str(archive), "."), cwd=stage, check=True)
         else:
             with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as zip_file:
                 for path in stage.rglob("*"):
                     if path.is_file():
-                        relative = path.relative_to(stage)
-                        zip_file.write(path, relative if bundle_cuda else Path("FlowHMR") / relative)
+                        zip_file.write(path, path.relative_to(stage))
         if archive.stat().st_size <= VOLUME_SIZE:
             shutil.move(archive, output / archive.name)
         elif not bundle_cuda:
