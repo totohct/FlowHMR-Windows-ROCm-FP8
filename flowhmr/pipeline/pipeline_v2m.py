@@ -604,6 +604,8 @@ class V2MPipeline(SimpleV2MPipeline):
             y0_list.append(noise)
         y0 = torch.cat(y0_list, dim=0)
 
+        ode_cache = {}
+
         def fn(t: Tensor, x: Tensor) -> Tensor:
             if step_callback is not None:
                 step_callback()
@@ -615,6 +617,7 @@ class V2MPipeline(SimpleV2MPipeline):
                 timesteps=t.expand(x_input.shape[0]),
                 x_mask_temporal=x_mask_temporal,
                 ctxt_mask_temporal=x_mask_temporal,
+                ode_cache=ode_cache,
             )
 
             if self.pred_type == "velocity":
@@ -632,8 +635,14 @@ class V2MPipeline(SimpleV2MPipeline):
             return x_pred
 
         t = torch.linspace(0, 1, self.validation_steps + 1, device=device, dtype=dtype)
-        trajectory = odeint_custom(fn, y0, t, **self._noise_scheduler_cfg)
-        sampled: Tensor = trajectory[-1]
+        use_bf16 = False
+        if device.type == "cuda":
+            from flowhmr.runtime_rocm import supports_bf16
+
+            use_bf16 = supports_bf16(torch, device)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            trajectory = odeint_custom(fn, y0, t, **self._noise_scheduler_cfg)
+        sampled: Tensor = trajectory[-1].to(dtype)
 
         output = self.decode_motion(sampled, fps=self.fps)
 

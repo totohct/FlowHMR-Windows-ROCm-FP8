@@ -482,6 +482,82 @@ def _save_video_frames(
     return paths, image_size_hw, sample_indices
 
 
+def _load_video_frames_mem(
+    video_path: str,
+    *,
+    frame_range: Optional[Tuple[int, int]] = None,
+    max_frames: Optional[int] = None,
+    frame_interval: int = 1,
+    mode: str = "max_size",
+    image_resolution: int = 512,
+    patch_size: int = 16,
+) -> tuple[torch.Tensor, tuple[int, int], list[int]]:
+    import cv2
+    from PIL import Image
+    from torchvision import transforms as TF
+    from vggt_omega.utils.load_fn import (
+        _balanced_target_shape,
+        _crop_to_supported_aspect_ratio,
+        _max_size_target_shape,
+        _pad_images_to_common_size,
+    )
+
+    start, end = frame_range if frame_range is not None else (0, None)
+    start = max(int(start), 0)
+    if end is not None:
+        end = int(end)
+    frame_interval = max(1, int(frame_interval))
+
+    images: list[torch.Tensor] = []
+    shapes: set[tuple[int, int]] = set()
+    sample_indices: list[int] = []
+    image_size_hw: tuple[int, int] | None = None
+    to_tensor = TF.ToTensor()
+    frame_idx = start
+    cap = open_video_at_frame(video_path, start)
+    try:
+        while True:
+            if end is not None and frame_idx > end:
+                break
+            if max_frames is not None and max_frames > 0 and len(images) >= max_frames:
+                break
+            rel_idx = frame_idx - start
+            should_sample = (rel_idx % frame_interval == 0) or (end is not None and frame_idx == end)
+            if should_sample or image_size_hw is None:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                if image_size_hw is None:
+                    h, w = frame.shape[:2]
+                    image_size_hw = (int(h), int(w))
+                if should_sample:
+                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    pil_img = _crop_to_supported_aspect_ratio(Image.fromarray(rgb))
+                    iw, ih = pil_img.size
+                    aspect_ratio = ih / max(iw, 1)
+                    if mode == "balanced":
+                        th, tw = _balanced_target_shape(aspect_ratio, image_resolution, patch_size)
+                    else:
+                        th, tw = _max_size_target_shape(aspect_ratio, image_resolution, patch_size)
+                    pil_img = pil_img.resize((tw, th), Image.Resampling.BICUBIC)
+                    ten = to_tensor(pil_img)
+                    shapes.add((ten.shape[1], ten.shape[2]))
+                    images.append(ten)
+                    sample_indices.append(rel_idx)
+            else:
+                if not cap.grab():
+                    break
+            frame_idx += 1
+    finally:
+        cap.release()
+
+    if not images or image_size_hw is None:
+        raise ValueError(f"VGGT-Omega read no frames from video: {video_path}, frame_range={frame_range}")
+    if len(shapes) > 1:
+        images = _pad_images_to_common_size(images, shapes)
+    return torch.stack(images), image_size_hw, sample_indices
+
+
 def extract_vggt_camera(
     video_path: str,
     *,
@@ -513,24 +589,42 @@ def extract_vggt_camera(
     from vggt_omega.utils.load_fn import load_and_preprocess_images
     from vggt_omega.utils.pose_enc import encoding_to_camera
 
-    if output_npz:
+    if keep_frames and output_npz:
         frame_dir = output_npz + ".frames"
         if osp.isdir(frame_dir):
             shutil.rmtree(frame_dir)
         tmp_ctx = None
         os.makedirs(frame_dir, exist_ok=True)
-    else:
+    elif keep_frames:
         tmp_ctx = tempfile.TemporaryDirectory(prefix="vggt_omega_frames_")
         frame_dir = tmp_ctx.name
+    else:
+        tmp_ctx = None
+        frame_dir = None
 
     try:
-        frame_paths, original_image_size_hw, sample_indices = _save_video_frames(
-            video_path,
-            frame_dir,
-            frame_range=frame_range,
-            max_frames=expected_len,
-            frame_interval=frame_interval,
-        )
+        if keep_frames:
+            frame_paths, original_image_size_hw, sample_indices = _save_video_frames(
+                video_path,
+                frame_dir,
+                frame_range=frame_range,
+                max_frames=expected_len,
+                frame_interval=frame_interval,
+            )
+            images_cpu = load_and_preprocess_images(
+                frame_paths,
+                mode=preprocess_mode,
+                image_resolution=image_resolution,
+            )
+        else:
+            images_cpu, original_image_size_hw, sample_indices = _load_video_frames_mem(
+                video_path,
+                frame_range=frame_range,
+                max_frames=expected_len,
+                frame_interval=frame_interval,
+                mode=preprocess_mode,
+                image_resolution=image_resolution,
+            )
         if expected_len is not None:
             target_len = int(expected_len)
             if sample_indices[-1] != target_len - 1:
@@ -541,15 +635,11 @@ def extract_vggt_camera(
         else:
             target_len = sample_indices[-1] + 1
         profile = "cpu" if device_obj.type == "cpu" else "low_vram" if compact else "full"
-        print(f"  [vggt] sampled {len(frame_paths)}/{target_len} frames "
+        print(f"  [vggt] sampled {len(sample_indices)}/{target_len} frames "
               f"(interval={frame_interval}, resolution={image_resolution}, profile={profile})", flush=True)
 
         model = _load_vggt_model(checkpoint_path, device_obj, compact)
-        images = load_and_preprocess_images(
-            frame_paths,
-            mode=preprocess_mode,
-            image_resolution=image_resolution,
-        ).to(device_obj)
+        images = images_cpu.to(device_obj)
 
         with torch.inference_mode():
             pose = _predict_camera(model, images, device_obj, compact=compact)
@@ -628,7 +718,7 @@ def extract_vggt_camera(
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
-        elif not keep_frames and output_npz:
+        elif not keep_frames and output_npz and frame_dir:
             shutil.rmtree(frame_dir, ignore_errors=True)
 
 

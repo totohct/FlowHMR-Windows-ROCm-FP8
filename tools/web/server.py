@@ -988,7 +988,7 @@ def _scene_status_locked(parent, members):
         order = ("waiting_user", "running", "cancel_requested", "queued", "uploading")
         current = min(active, key=lambda j: (order.index(j["status"]), j["created"]))
         view.update({k: current.get(k) for k in ("status", "message", "stages", "loading_models", "sam_batch",
-                                                 "hamer_report", "camera", "correction")})
+                                                 "vram", "hamer_report", "camera", "correction")})
         if current.get("selected_person") is not None:
             view["current_person"] = current["selected_person"] + 1
         view["progress"] = int(sum(j["progress"] for j in members) * .95 / len(members))
@@ -2459,7 +2459,7 @@ def api_jobs():
 
     keys = ("id", "filename", "status", "progress", "created", "finished", "num_frames", "params", "recovered", "source", "selection_policy",
             "selected_person", "person_count", "person_done", "message", "loading_models", "scene_state", "source_frames", "stages",
-            "sam_batch", "camera", "crossing_opt_used", "crossing_opt_reason",
+            "sam_batch", "vram", "camera", "crossing_opt_used", "crossing_opt_reason",
             "camera_state", "camera_progress", "camera_finished",
             "camera_available", "camera_revision")
     with JOBS_LOCK:

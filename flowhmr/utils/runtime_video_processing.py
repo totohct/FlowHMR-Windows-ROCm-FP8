@@ -1,7 +1,9 @@
 import os
 import os.path as osp
+import queue
 import shutil
 import subprocess
+import threading
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
@@ -10,6 +12,7 @@ import cv2
 import numpy as np
 import supervision as sv
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
 from flowhmr.model_files import YOLOX, file_present, resolve_model
@@ -145,9 +148,9 @@ class YOLOXHumanDetector:
 
         from yolox.exp import get_exp # type: ignore
         from yolox.data.data_augment import ValTransform # type: ignore
-        from yolox.utils import postprocess # type: ignore
+        from yolox.utils import fuse_model, postprocess # type: ignore
 
-        self.device = device
+        self.device = torch.device(device)
         self.test_size = test_size
         self._postprocess = postprocess
         self.preproc = ValTransform(legacy=False)
@@ -156,10 +159,50 @@ class YOLOXHumanDetector:
         model = exp.get_model()
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
         model.load_state_dict(ckpt["model"])
-        model.to(device)
+        model.to(self.device)
         model.eval()
+        self._use_fp16 = self.device.type == "cuda"
+        if self._use_fp16:
+            # Fusing Conv+BN removes all BatchNorm2d layers, allowing scoped MIOpen/cuDNN acceleration.
+            model.requires_grad_(False)
+            with torch.no_grad():
+                fuse_model(model)
+            model.half()
         self.model = model
         self.num_classes = exp.num_classes
+
+    def _infer_model(self, batch_tensor: Tensor) -> Tensor:
+        if self.device.type != "cuda":
+            return self.model(batch_tensor)
+        prev_cudnn = torch.backends.cudnn.enabled
+        torch.backends.cudnn.enabled = True
+        try:
+            return self.model(batch_tensor)
+        finally:
+            torch.backends.cudnn.enabled = prev_cudnn
+
+    def _format_detections(
+        self,
+        output: Optional[Tensor],
+        ratio: float,
+        img_h: int,
+        img_w: int,
+        det_cat_id: int,
+        default_to_full_image: bool,
+    ) -> Optional[np.ndarray]:
+        if output is None:
+            if default_to_full_image:
+                return np.array([[0, 0, img_w, img_h, 1.0]], dtype=np.float32)
+            return None
+        det = output.cpu().numpy()  # (N, 7): x1,y1,x2,y2,obj_conf,cls_conf,cls_id
+        det = det[det[:, 6].astype(int) == det_cat_id]
+        if len(det) == 0:
+            if default_to_full_image:
+                return np.array([[0, 0, img_w, img_h, 1.0]], dtype=np.float32)
+            return None
+        bboxes = det[:, :4] / ratio
+        scores = det[:, 4] * det[:, 5]
+        return np.hstack([bboxes, scores[:, None]]).astype(np.float32)
 
     def run_human_detection(
         self,
@@ -173,30 +216,59 @@ class YOLOXHumanDetector:
         ratio = min(self.test_size[0] / h, self.test_size[1] / w)
 
         img_pre, _ = self.preproc(img, None, self.test_size)
-        img_tensor = torch.from_numpy(img_pre).unsqueeze(0).float().to(self.device)
+        img_tensor = torch.from_numpy(img_pre).unsqueeze(0).to(
+            device=self.device,
+            dtype=torch.float16 if self._use_fp16 else torch.float32,
+        )
 
         with torch.no_grad():
-            outputs = self.model(img_tensor)
-            outputs = self._postprocess(outputs, self.num_classes, bbox_thr, nms_thr, class_agnostic=True)
+            outputs = self._infer_model(img_tensor)
+            outputs = self._postprocess(outputs.float(), self.num_classes, bbox_thr, nms_thr, class_agnostic=True)
 
-        if outputs[0] is None:
-            if default_to_full_image:
-                return np.array([[0, 0, w, h, 1.0]], dtype=np.float32)
-            return None
+        return self._format_detections(outputs[0], ratio, h, w, det_cat_id, default_to_full_image)
 
-        det = outputs[0].cpu().numpy() # (N, 7): x1,y1,x2,y2,obj_conf,cls_conf,cls_id
-        person_mask = det[:, 6].astype(int) == det_cat_id
-        det = det[person_mask]
+    def run_human_detection_batch(
+        self,
+        imgs: List[np.ndarray],
+        det_cat_id: int = 0,
+        bbox_thr: float = 0.5,
+        nms_thr: float = 0.3,
+        default_to_full_image: bool = True,
+    ) -> List[Optional[np.ndarray]]:
+        if not imgs:
+            return []
+        first_shape = imgs[0].shape[:2]
+        if len(imgs) == 1 or self.device.type != "cuda" or any(im.shape[:2] != first_shape for im in imgs):
+            return [
+                self.run_human_detection(
+                    im, det_cat_id=det_cat_id, bbox_thr=bbox_thr,
+                    nms_thr=nms_thr, default_to_full_image=default_to_full_image,
+                )
+                for im in imgs
+            ]
 
-        if len(det) == 0:
-            if default_to_full_image:
-                return np.array([[0, 0, w, h, 1.0]], dtype=np.float32)
-            return None
+        h, w = first_shape
+        test_h, test_w = int(self.test_size[0]), int(self.test_size[1])
+        ratio = min(test_h / h, test_w / w)
+        resized_h, resized_w = int(h * ratio), int(w * ratio)
+        dtype = torch.float16 if self._use_fp16 else torch.float32
 
-        bboxes = det[:, :4] / ratio
-        scores = det[:, 4] * det[:, 5] # obj_conf * cls_conf
-        result = np.hstack([bboxes, scores[:, None]]).astype(np.float32)
-        return result
+        with torch.no_grad():
+            frames_np = np.ascontiguousarray(np.stack(imgs, axis=0))
+            frames_u8 = torch.from_numpy(frames_np).to(self.device, non_blocking=True)
+            frames_f = frames_u8.permute(0, 3, 1, 2).float()  # BGR HWC -> CHW [0, 255]
+            resized = F.interpolate(frames_f, size=(resized_h, resized_w), mode="bilinear", align_corners=False)
+            if self._use_fp16:
+                resized = resized.half()
+            batch_t = torch.full((len(imgs), 3, test_h, test_w), 114.0, device=self.device, dtype=dtype)
+            batch_t[:, :, :resized_h, :resized_w] = resized
+            outputs = self._infer_model(batch_t)
+            outputs = self._postprocess(outputs.float(), self.num_classes, bbox_thr, nms_thr, class_agnostic=True)
+
+        return [
+            self._format_detections(out_i, ratio, h, w, det_cat_id, default_to_full_image)
+            for out_i in outputs
+        ]
 
 
 def build_human_detector(device: torch.device) -> YOLOXHumanDetector:
@@ -288,7 +360,9 @@ class VideoProcessor:
                 # FFmpeg 9 removed -vsync; -fps_mode cfr expresses the same constant
                 # frame-rate behavior for filtered output.
                 cmd += ["-vf", f"fps={int(force_fps)}", "-c:v", encoder_name, "-fps_mode", "cfr", "-pix_fmt", "yuv420p"]
-                if "libx264" in encoder_name or "libx265" in encoder_name:
+                if "h264_amf" in encoder_name:
+                    cmd += ["-quality", "speed", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22"]
+                elif "libx264" in encoder_name or "libx265" in encoder_name:
                     cmd += ["-preset", "fast", "-crf", "22"]
                 elif "nvenc" in encoder_name:
                     cmd += ["-preset", "p4", "-cq", "24"]
@@ -301,7 +375,7 @@ class VideoProcessor:
             return cmd
 
         if force_fps:
-            candidate_encoders: List[Optional[str]] = ["libx264", "h264_nvenc", "mpeg4", "libx265"]
+            candidate_encoders: List[Optional[str]] = ["h264_amf", "libx264", "h264_nvenc", "mpeg4", "libx265"]
         else:
             candidate_encoders = [None]
 
@@ -370,47 +444,99 @@ class VideoProcessor:
             pbar_total = planned if planned is not None else "?"
             if planned is not None and planned <= 0:
                 raise ValueError(f"起始帧超出素材范围（共 {total_frames} 帧）。")
-            while end_frame is None or frame_idx <= end_frame:
-                if cancel_check is not None:
-                    cancel_check()
-                ok, frame_bgr = cap.read()
-                if not ok:
-                    break
-                if shot_detector is not None:
-                    shot_detector.observe(frame_bgr)
+            det_q: queue.Queue = queue.Queue(maxsize=3)
+            stop_det = threading.Event()
+            det_chunk_size = 16
+            is_hip = getattr(torch.version, "hip", None) is not None
 
-                results = self.detector.run_human_detection(
-                    frame_bgr, det_cat_id=0, bbox_thr=bbox_thr, nms_thr=nms_thr, default_to_full_image=False,
-                )
+            def _det_decode_worker():
+                chunk: List[np.ndarray] = []
+                cur_idx = start_frame
+                try:
+                    while not stop_det.is_set() and (end_frame is None or cur_idx <= end_frame):
+                        ok, frame_bgr = cap.read()
+                        if not ok:
+                            break
+                        chunk.append(frame_bgr)
+                        cur_idx += 1
+                        if len(chunk) >= det_chunk_size:
+                            while not stop_det.is_set():
+                                try:
+                                    det_q.put(("frames", chunk), timeout=0.1)
+                                    chunk = []
+                                    break
+                                except queue.Full:
+                                    continue
+                    if chunk and not stop_det.is_set():
+                        while not stop_det.is_set():
+                            try:
+                                det_q.put(("frames", chunk), timeout=0.1)
+                                break
+                            except queue.Full:
+                                continue
+                    if not stop_det.is_set():
+                        det_q.put(("done", None), timeout=0.5)
+                except Exception as exc:
+                    try:
+                        det_q.put(("err", exc), timeout=0.5)
+                    except queue.Full:
+                        pass
 
-                if results is not None and len(results) > 0:
-                    if not isinstance(results, np.ndarray):
-                        results = np.array(results)
-                    xyxy = results[:, :4].astype(np.float32)
-                    confidence = results[:, 4].astype(np.float32)
-                    class_id = np.zeros((len(results),), dtype=int)
-                else:
-                    xyxy = np.empty((0, 4), dtype=np.float32)
-                    confidence = np.empty((0,), dtype=np.float32)
-                    class_id = np.empty((0,), dtype=int)
+            decode_thread = threading.Thread(target=_det_decode_worker, daemon=True)
+            decode_thread.start()
+            try:
+                while end_frame is None or frame_idx <= end_frame:
+                    if cancel_check is not None:
+                        cancel_check()
+                    kind, payload = det_q.get()
+                    if kind == "done":
+                        break
+                    if kind == "err":
+                        raise payload
 
-                detections = sv.Detections(xyxy=xyxy, confidence=confidence, class_id=class_id)
-                detections = tracker.update_with_detections(detections)
+                    run_payload = payload
+                    if is_hip and 0 < len(payload) < det_chunk_size:
+                        run_payload = payload + [payload[-1]] * (det_chunk_size - len(payload))
+                    batch_results = self.detector.run_human_detection_batch(
+                        run_payload, det_cat_id=0, bbox_thr=bbox_thr, nms_thr=nms_thr, default_to_full_image=False,
+                    )[:len(payload)]
+                    for frame_bgr, results in zip(payload, batch_results):
+                        if cancel_check is not None:
+                            cancel_check()
+                        if shot_detector is not None:
+                            shot_detector.observe(frame_bgr)
 
-                tids = detections.tracker_id
-                if tids is None:
-                    tids = np.empty((0,), dtype=np.int64)
-                for tid, box in zip(tids, detections.xyxy):
-                    tid_i = int(tid)
-                    raw_tracks[tid_i]["bboxes"].append(box.astype(np.float32))
-                    raw_tracks[tid_i]["frames"].append(frame_idx)
+                        if results is not None and len(results) > 0:
+                            if not isinstance(results, np.ndarray):
+                                results = np.array(results)
+                            xyxy = results[:, :4].astype(np.float32)
+                            confidence = results[:, 4].astype(np.float32)
+                            class_id = np.zeros((len(results),), dtype=int)
+                        else:
+                            xyxy = np.empty((0, 4), dtype=np.float32)
+                            confidence = np.empty((0,), dtype=np.float32)
+                            class_id = np.empty((0,), dtype=int)
 
-                frame_idx += 1
-                processed = frame_idx - start_frame
-                if processed % 100 == 0:
-                    print(f">>> bbox detection: {processed}/{pbar_total} frames", flush=True)
-                if on_progress is not None:
-                    on_progress(processed, planned)
+                        detections = sv.Detections(xyxy=xyxy, confidence=confidence, class_id=class_id)
+                        detections = tracker.update_with_detections(detections)
+
+                        tids = detections.tracker_id
+                        if tids is None:
+                            tids = np.empty((0,), dtype=np.int64)
+                        for tid, box in zip(tids, detections.xyxy):
+                            tid_i = int(tid)
+                            raw_tracks[tid_i]["bboxes"].append(box.astype(np.float32))
+                            raw_tracks[tid_i]["frames"].append(frame_idx)
+
+                        frame_idx += 1
+                        processed = frame_idx - start_frame
+                        if processed % 100 == 0:
+                            print(f">>> bbox detection: {processed}/{pbar_total} frames", flush=True)
+                        if on_progress is not None:
+                            on_progress(processed, planned)
+            finally:
+                stop_det.set()
+                decode_thread.join(timeout=2.0)
         finally:
             cap.release()
 

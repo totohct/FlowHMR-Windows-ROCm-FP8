@@ -5,11 +5,58 @@ tokens consumed by FlowHMR, before the unused fusion and refinement stages.
 """
 
 from contextlib import nullcontext
+import threading
 
 import numpy as np
 import torch
 
 from .sam_feature_only import unmasked_features
+
+
+_PINNED_FRAME_LOCK = threading.Lock()
+_PINNED_FRAME_CACHE: dict[int, tuple[torch.Tensor, tuple[int, int], object]] = {}
+
+
+def _stage_frames_to_gpu(images, device: torch.device) -> torch.Tensor:
+    frame_count = len(images)
+    height, width = images[0].shape[:2]
+    if device.type != "cuda":
+        host = torch.empty((frame_count, height, width, 3), dtype=torch.uint8)
+        host_np = host.numpy()
+        for idx, img in enumerate(images):
+            np.copyto(host_np[idx], img)
+        return host
+
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    with _PINNED_FRAME_LOCK:
+        entry = _PINNED_FRAME_CACHE.get(dev_idx)
+        if entry is not None:
+            buf, cached_hw, pending_ev = entry
+            if pending_ev is not None:
+                pending_ev.synchronize()
+            if cached_hw != (height, width) or buf.shape[0] < frame_count:
+                buf = None
+        else:
+            buf = None
+
+        if buf is None:
+            try:
+                buf = torch.empty(
+                    (frame_count, height, width, 3), dtype=torch.uint8, pin_memory=True
+                )
+            except RuntimeError:
+                buf = torch.empty((frame_count, height, width, 3), dtype=torch.uint8)
+
+        host_view = buf[:frame_count]
+        host_np = host_view.numpy()
+        for idx, img in enumerate(images):
+            np.copyto(host_np[idx], img)
+
+        frames_u8 = host_view.to(device, non_blocking=True)
+        ev = torch.cuda.Event()
+        ev.record(torch.cuda.current_stream(device))
+        _PINNED_FRAME_CACHE[dev_idx] = (buf, (height, width), ev)
+        return frames_u8
 
 
 class _HandTokensReady(Exception):
@@ -47,7 +94,7 @@ def mask_prompt_score(mask, box, *, min_pixels=64, min_fraction=0.02):
 def extract_tokens(estimator, images, boxes, cameras, *, gpu_preprocess=False,
                    merge_hands=False, hand_boxes_out=None, hand_boxes_only=False,
                    hand_indices=None, fast_features=False, hand_skeleton=None,
-                   masks=None, observations_out=None):
+                   body_sparse=None, masks=None, observations_out=None):
     """Return CPU float32 ``(frames, 3072)`` tokens in body/left/right order.
 
     ``images`` contains RGB uint8 frames, one selected person per frame.
@@ -69,8 +116,10 @@ def extract_tokens(estimator, images, boxes, cameras, *, gpu_preprocess=False,
     """
     if not images or len(images) != len(boxes) or len(images) != len(cameras):
         raise ValueError("Expected equally sized, nonempty images, boxes and cameras")
-    boxes = torch.as_tensor(boxes).detach().cpu().numpy().reshape(-1, 4)
-    cameras = torch.as_tensor(cameras).detach().cpu().reshape(-1, 3, 3)
+    boxes = (boxes.detach().cpu().numpy() if isinstance(boxes, torch.Tensor)
+             else np.asarray(boxes, dtype=np.float32)).reshape(-1, 4)
+    cameras = (cameras.detach().cpu() if isinstance(cameras, torch.Tensor)
+               else torch.as_tensor(np.asarray(cameras, dtype=np.float32))).reshape(-1, 3, 3)
     if len(boxes) != len(images) or len(cameras) != len(images):
         raise ValueError("Expected one box and one camera per frame")
     if not np.isfinite(boxes).all() or not torch.isfinite(cameras).all():
@@ -163,7 +212,8 @@ def extract_tokens(estimator, images, boxes, cameras, *, gpu_preprocess=False,
     # the hands. Only our batched path consumes hand boxes directly.
     can_skip = (fast_features and not original_single and not model.training
                 and model.cfg.MODEL.DECODER.get("DO_HAND_DETECT_TOKENS", False))
-    feature_context = (unmasked_features(model, hand_skeleton, keep_body_pose=observations_out is not None)
+    feature_context = (unmasked_features(model, hand_skeleton, keep_body_pose=observations_out is not None,
+                                         body_sparse=body_sparse)
                        if can_skip else nullcontext())
     state_names = ("_batch_size", "_max_num_person", "_person_valid", "body_batch_idx", "hand_batch_idx")
     state = {name: getattr(model, name) for name in state_names if hasattr(model, name)}
@@ -184,13 +234,29 @@ def extract_tokens(estimator, images, boxes, cameras, *, gpu_preprocess=False,
                 except _HandTokensReady:
                     pass
                 return collected_tokens()
-            frames = ([torch.as_tensor(np.ascontiguousarray(img), device=device) for img in images]
-                      if gpu_preprocess else images)
+            same_shape = gpu_preprocess and all(img.shape == images[0].shape for img in images)
+            frames_u8 = _stage_frames_to_gpu(images, device) if same_shape else None
+            frames = (
+                None if same_shape
+                else [torch.as_tensor(np.ascontiguousarray(img), device=device) for img in images]
+                if gpu_preprocess else images
+            )
             if masks is None:
-                body_batch = _combine_batches([
-                    prepare(image, box, camera, estimator.transform)
-                    for image, box, camera in zip(frames, boxes, cameras)
-                ], device)
+                if frames_u8 is not None:
+                    from .sam_gpu_preprocess import prepare_gpu_batch_multi
+
+                    body_batch = prepare_gpu_batch_multi(
+                        frames_u8,
+                        np.arange(frame_count, dtype=np.int32),
+                        boxes,
+                        cameras,
+                        estimator.transform,
+                    )
+                else:
+                    body_batch = _combine_batches([
+                        prepare(image, box, camera, estimator.transform)
+                        for image, box, camera in zip(frames, boxes, cameras)
+                    ], device)
             else:
                 # Mask prompts need the original CPU transform (SAM's public
                 # prepare_batch); hand crops keep the faster GPU preprocessing.
@@ -220,16 +286,44 @@ def extract_tokens(estimator, images, boxes, cameras, *, gpu_preprocess=False,
                 return torch.from_numpy(np.stack((left_boxes, right_boxes), axis=1).astype(np.float32))
 
             def run_hands(indices, sides):
-                batches = []
-                for side in sides:
-                    for index in indices:
-                        image = frames[index]
-                        box = (left_boxes if side == "left" else right_boxes)[index].copy()
-                        if side == "left":
-                            box[[0, 2]] = image.shape[1] - box[[2, 0]] - 1
-                            image = image.flip(1) if gpu_preprocess else image[:, ::-1]
-                        batches.append(prepare(image, box, cameras[index], estimator.transform_hand))
-                batch = _combine_batches(batches, device)
+                if frames_u8 is not None:
+                    from .sam_gpu_preprocess import prepare_gpu_batch_multi
+
+                    img_w = frames_u8.shape[2]
+                    f_idx = []
+                    h_boxes = []
+                    h_cams = []
+                    flips = []
+                    for side in sides:
+                        for index in indices:
+                            box = (left_boxes if side == "left" else right_boxes)[index].copy()
+                            if side == "left":
+                                box[[0, 2]] = img_w - box[[2, 0]] - 1
+                                flips.append(1)
+                            else:
+                                flips.append(0)
+                            f_idx.append(index)
+                            h_boxes.append(box)
+                            h_cams.append(cameras[index])
+                    batch = prepare_gpu_batch_multi(
+                        frames_u8,
+                        f_idx,
+                        np.stack(h_boxes, axis=0),
+                        torch.stack(h_cams, dim=0),
+                        estimator.transform_hand,
+                        flip_flags=flips,
+                    )
+                else:
+                    batches = []
+                    for side in sides:
+                        for index in indices:
+                            image = frames[index]
+                            box = (left_boxes if side == "left" else right_boxes)[index].copy()
+                            if side == "left":
+                                box[[0, 2]] = image.shape[1] - box[[2, 0]] - 1
+                                image = image.flip(1) if gpu_preprocess else image[:, ::-1]
+                            batches.append(prepare(image, box, cameras[index], estimator.transform_hand))
+                    batch = _combine_batches(batches, device)
                 model._initialize_batch(batch)
                 try:
                     model.forward_step(batch, decoder_type="hand")

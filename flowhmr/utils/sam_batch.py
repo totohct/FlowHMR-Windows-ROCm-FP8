@@ -83,6 +83,10 @@ class _Memory:
     reserved: int = 0
     driver_budget: int = 0
     driver_usage: int = 0
+    driver_overflow: int = 0
+    non_local_budget: int = 0
+    non_local_usage: int = 0
+    shared_spill: int = 0
     vram_unreported: bool = False
 
 
@@ -96,7 +100,9 @@ class SAMBatchPlanner:
         self.host_processing = host_processing
         self.frame_bytes = frame_bytes
         self.process = psutil.Process()
+        self.monitor = None
         self.driver = None
+        self.baseline_non_local = 0
         self.hip_on_windows = sys.platform == "win32" and bool(getattr(torch.version, "hip", None))
         if device.type == "xpu":
             from flowhmr.runtime_xpu import is_integrated
@@ -105,15 +111,37 @@ class SAMBatchPlanner:
         else:
             self.shared_gpu = self.gpu and uses_shared_memory(torch, device)
         if device.type == "cuda" and sys.platform == "win32" and not self.shared_gpu:
-            from .windows_memory import VideoMemoryBudget
-            with suppress(AttributeError, OSError):
-                ordinal = device.index if device.index is not None else torch.cuda.current_device()
-                self.driver = VideoMemoryBudget(ordinal, self.hip_on_windows)
+            with suppress(AttributeError, OSError, RuntimeError):
+                from .vram_monitor import VRAMOverflowMonitor
+
+                self.monitor = VRAMOverflowMonitor(device)
+                self.driver = self.monitor.driver
+                self.baseline_non_local = self.monitor.baseline_non_local
         self.last_good = 0
+        if self.gpu and not self.shared_gpu and not self.host_processing:
+            try:
+                free_vram, _ = self.accelerator.mem_get_info(self.device)
+            except Exception:
+                free_vram = 0
+            budget_info = self.driver.local() if self.driver is not None else None
+            if budget_info is not None:
+                free_vram = min(free_vram, max(0, budget_info[0] - budget_info[1]))
+            if free_vram >= 12 * 1024 * MIB and self.device.type == "cuda":
+                from flowhmr.hip_kernels import hip_fp8_enabled
+
+                if hip_fp8_enabled(self.device):
+                    self.last_good = 24
+            if self.last_good == 0 and free_vram >= 6 * 1024 * MIB:
+                self.last_good = 16
         self.seen_hands = False
+        self.last_overflow_bytes = 0
+        self.peak_overflow_bytes = 0
+        self.peak_shared_spill_bytes = 0
+        self.overflow_events = 0
         self.vram_per_crop = 0
         self.vram_per_frame = 0
         self.ram_per_frame = 0
+        self._warm_observed = False
         self.retry_limit = None
         self.retry_size = None
         self.low_memory = False
@@ -122,7 +150,11 @@ class SAMBatchPlanner:
             self.info["shared_memory"] = True
 
     def close(self):
-        if self.driver is not None:
+        if self.monitor is not None:
+            self.monitor.close()
+            self.monitor = None
+            self.driver = None
+        elif self.driver is not None:
             self.driver.close()
             self.driver = None
 
@@ -163,12 +195,17 @@ class SAMBatchPlanner:
                     memory.vram_room = max(0, memory.ram_room) + max(0, memory.reserved - memory.allocated)
                 return memory
             memory.vram_free, memory.vram_total = free, total
-            budget = self.driver.local() if self.driver is not None else None
-            if budget is not None:
-                memory.driver_budget, memory.driver_usage = budget
-                free = min(free, memory.driver_budget - memory.driver_usage)
+            d_info = self.driver.memory_info() if self.driver is not None else None
+            if d_info is not None:
+                memory.driver_budget = d_info["local_budget"]
+                memory.driver_usage = d_info["local_usage"]
+                memory.driver_overflow = d_info["local_overflow"]
+                memory.non_local_budget = d_info["non_local_budget"]
+                memory.non_local_usage = d_info["non_local_usage"]
+                memory.shared_spill = max(0, d_info["non_local_usage"] - self.baseline_non_local)
+                free = min(free, max(0, memory.driver_budget - memory.driver_usage))
             reserve = max(768 * MIB, min(2 * 1024 * MIB, total // 12))
-            if self.hip_on_windows and budget is None:
+            if self.hip_on_windows and d_info is None:
                 reserve *= 2  # Keep more headroom without the Windows driver budget.
             memory.vram_room = free + max(0, memory.reserved - memory.allocated) - reserve
         return memory
@@ -176,17 +213,26 @@ class SAMBatchPlanner:
     def choose(self, memory, remaining, pending_output, hand_crops):
         # A batch of one is also a real output frame. Never allocate separate
         # calibration tensors or jump to a large untested batch.
-        maximum = min(remaining, self.last_good + max(1, self.last_good // 2))
+        growth = 0 if (self.last_good > 0 and not self.seen_hands) else max(1, self.last_good // 2)
+        maximum = min(remaining, self.last_good + growth)
         if self.retry_limit is not None:
             maximum = min(maximum, self.retry_limit)
         if self.retry_size is not None:
             maximum = min(maximum, self.retry_size)
-        if not self.seen_hands and hand_crops(maximum):
+        if not self.seen_hands and hand_crops(maximum) and self.last_good == 0:
             maximum = 1
 
-        crop_ram = (256 if not self.gpu or self.host_processing else 8) * MIB
+        discrete_gpu = self.gpu and not self.shared_gpu and not self.host_processing
+        crop_ram = (256 if not discrete_gpu else 8) * MIB
         ram_per_frame = max(self.ram_per_frame * 5 // 4, 3 * self.frame_bytes + crop_ram)
-        ram_room = memory.ram_room - pending_output
+        if discrete_gpu:
+            ram_per_frame = min(ram_per_frame, 6 * self.frame_bytes + 16 * MIB)
+            # Discrete GPUs keep models in VRAM and reuse modest host buffers;
+            # avoid aborting on a 5%-of-RAM reserve (800+ MiB) when >=256 MiB remains.
+            base_ram_room = max(memory.ram_room, memory.ram_free - 256 * MIB)
+        else:
+            base_ram_room = memory.ram_room
+        ram_room = base_ram_room - pending_output
         if not self.last_good:
             ram_room -= 1024 * MIB  # Decoder and first forward pass can initialize host workspaces.
         maximum = min(maximum, ram_room // ram_per_frame)
@@ -203,7 +249,12 @@ class SAMBatchPlanner:
         vram_per_frame = max(256 * MIB, self.vram_per_frame * 5 // 4)
         cached = max(0, memory.reserved - memory.allocated)
         fits_gpu = False
-        for count in range(maximum, 0, -1):
+        candidates = range(maximum, 0, -1)
+        if (self.hip_on_windows and self.last_good > 0 and self.seen_hands
+                and self.last_overflow_bytes == 0 and self.last_good <= maximum):
+            # Keep a stable steady-state batch size on ROCm unless memory shrinks.
+            candidates = [self.last_good, *(c for c in candidates if c != self.last_good)]
+        for count in candidates:
             source_images = 0 if self.low_memory else count * self.frame_bytes
             estimate = max(hand_crops(count) * vram_per_crop, count * vram_per_frame)
             estimate += source_images
@@ -220,8 +271,11 @@ class SAMBatchPlanner:
     def begin(self):
         if self.gpu:
             self.accelerator.reset_peak_memory_stats(self.device)
+        if self.monitor is not None:
+            self.monitor.begin_window()
 
     def observe(self, before, after, count, hand_crops):
+        win = self.monitor.end_window() if self.monitor is not None else {}
         if self.gpu:
             peak_allocated = self.accelerator.max_memory_allocated(self.device)
             peak_reserved = self.accelerator.max_memory_reserved(self.device)
@@ -235,9 +289,32 @@ class SAMBatchPlanner:
                          after.process_ram_peak - before.process_ram_peak)
         # The cold batch includes persistent driver/decoder initialization.
         # Its retained memory is already accounted for in the next snapshot.
-        if self.last_good:
-            self.ram_per_frame = max(self.ram_per_frame, (ram_growth + count - 1) // count)
-        self.last_good = count
+        if self._warm_observed:
+            per_frame_ram = (ram_growth + count - 1) // count
+            if self.gpu and not self.shared_gpu and not self.host_processing:
+                per_frame_ram = min(per_frame_ram, 6 * self.frame_bytes + 16 * MIB)
+            self.ram_per_frame = max(self.ram_per_frame, per_frame_ram)
+
+        batch_overflow = max(after.driver_overflow, win.get("peak_overflow_mib", 0) * MIB)
+        batch_spill = max(after.shared_spill, win.get("peak_shared_spill_mib", 0) * MIB)
+        self.last_overflow_bytes = batch_overflow
+        self.peak_overflow_bytes = max(self.peak_overflow_bytes, batch_overflow)
+        self.peak_shared_spill_bytes = max(self.peak_shared_spill_bytes, batch_spill)
+        if batch_overflow > 0:
+            self.overflow_events += 1
+            print(
+                f"  [sam] WARNING: VRAM overflow detected (+{batch_overflow // MIB} MiB over WDDM budget) at batch={count}",
+                flush=True,
+            )
+            if count > 1:
+                capped = max(1, count - max(2, count // 4))
+                self.retry_limit = capped if self.retry_limit is None else min(self.retry_limit, capped)
+                self.last_good = capped
+            else:
+                self.last_good = count
+        else:
+            self.last_good = count
+        self._warm_observed = True
         self.seen_hands |= bool(hand_crops)
         self.retry_size = None
 
@@ -271,5 +348,13 @@ class SAMBatchPlanner:
         info["ram_free_mib"] = memory.ram_free // MIB
         if self.gpu and not memory.vram_unreported:
             info.update(free_mib=memory.vram_free // MIB, total_mib=memory.vram_total // MIB)
+            info["driver_budget_mib"] = (memory.driver_budget // MIB) if memory.driver_budget else None
+            info["driver_usage_mib"] = (memory.driver_usage // MIB) if memory.driver_budget else None
             info["driver_free_mib"] = (max(0, memory.driver_budget - memory.driver_usage) // MIB
                                        if memory.driver_budget else None)
+            info["vram_overflow_mib"] = self.last_overflow_bytes // MIB
+            info["peak_vram_overflow_mib"] = self.peak_overflow_bytes // MIB
+            info["vram_overflowed"] = self.peak_overflow_bytes > 0
+            info["vram_overflow_events"] = self.overflow_events
+            info["non_local_mib"] = memory.non_local_usage // MIB
+            info["shared_spill_mib"] = self.peak_shared_spill_bytes // MIB

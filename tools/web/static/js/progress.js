@@ -157,9 +157,14 @@ export function initProgress() {
     show(node, !!camera);
   }
 
-  function renderBatch(batch, status) {
+  function renderBatch(batch, status, vram) {
     const node = $("jobSamBatch");
     if (batch) {
+      const peakOverflow = Math.max(batch.peak_vram_overflow_mib ?? 0, vram?.peak_overflow_mib ?? 0);
+      const localUsage = batch.driver_usage_mib ?? vram?.peak_driver_usage_mib;
+      const localBudget = batch.driver_budget_mib ?? vram?.driver_budget_mib;
+      const nonLocal = batch.non_local_mib ?? vram?.peak_non_local_mib;
+      const overflowLabel = peakOverflow > 0 ? `VRAM overflow +${(peakOverflow / 1024).toFixed(2)} GiB` : "";
       setText(node, () => [
         "SAM",
         batch.backend === "hybrid" ? t("sam.backend_hybrid")
@@ -172,10 +177,17 @@ export function initProgress() {
           free: (Math.min(batch.free_mib, batch.driver_free_mib ?? Infinity) / 1024).toFixed(1),
           total: (batch.total_mib / 1024).toFixed(1),
         }) : "",
+        overflowLabel,
         !batch.reused && batch.ram_free_mib != null
           ? t("progress.ram_free", { free: (batch.ram_free_mib / 1024).toFixed(1) }) : "",
         batch.retries && !batch.reused ? t("progress.sam_retries", { count: batch.retries }) : "",
       ].filter(Boolean).join(" · "));
+      const tip = [
+        localUsage != null && localBudget != null ? `WDDM local: ${localUsage}/${localBudget} MiB` : "",
+        `Peak overflow: ${peakOverflow} MiB`,
+        nonLocal != null ? `Non-local shared: ${nonLocal} MiB` : "",
+      ].filter(Boolean).join(" | ");
+      setAttr(node, "title", tip);
     }
     show(node, !!batch);
   }
@@ -264,7 +276,7 @@ export function initProgress() {
         ? m("progress.long_motion", { frames: job.long_motion_frames }) : "");
       show("jobLongMotion", !!job.long_motion_frames);
       renderCamera(job.camera);
-      renderBatch(job.sam_batch, job.status);
+      renderBatch(job.sam_batch, job.status, job.vram);
       renderHamer(job.hamer_report);
       renderCorrection(job.correction, job.params);
       setText($("workspaceState"), () => job.status === "running" ? `${job.progress}% · ${jobMessage(job)}`

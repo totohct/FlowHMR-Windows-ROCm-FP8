@@ -243,21 +243,11 @@ def fit_floor_height(k3d: Tensor, axis: str = "y") -> Tensor:
     zs = k3d[..., axis_idx].amin(dim=-1).reshape(-1)
     zs, _ = torch.sort(zs)
 
-    min_z = zs.min()
-    max_z = zs.max()
-    zs = zs[zs <= min_z + (max_z - min_z) * 1.0]
-
     inlier_thresh = 0.05
-    best_inliers = -1
-    best_z = zs[0]
-    n = zs.numel()
-    for _ in range(10_000):
-        z = zs[torch.randint(0, n, (1,), device=zs.device)]
-        inliers = (zs - z).abs() < inlier_thresh
-        cnt = int(inliers.sum().item())
-        if cnt > best_inliers:
-            best_inliers = cnt
-            best_z = z
+    right = torch.searchsorted(zs, zs + inlier_thresh, right=False)
+    left = torch.searchsorted(zs, zs - inlier_thresh, right=True)
+    best_idx = int(torch.argmax(right - left).item())
+    best_z = zs[best_idx]
 
     offset_val = zs[(zs - best_z).abs() < inlier_thresh].median()
     height_offset = torch.zeros(3, device=k3d.device, dtype=k3d.dtype)
@@ -1166,6 +1156,8 @@ class V2MInferenceEngine:
             raise ValueError("sam_hand_stride must be 1, 2 or 4")
         from flowhmr.utils.runtime_hamer import hamer_available, load_hand_boxes, refine_fingers, MISSING_HAMER
         from flowhmr.utils.runtime_video_processing import VideoProcessor
+        from flowhmr.utils.vram_monitor import VRAMOverflowMonitor
+        import weakref
 
         extract_hand_boxes = getattr(self.sam_extractor, "extract_video_hand_boxes", None)
         if hamer and not hamer_available(self.device):
@@ -1173,9 +1165,23 @@ class V2MInferenceEngine:
         if hamer and extract_hand_boxes is None:
             raise RuntimeError("HaMeR 需要单 GPU 的 SAM 特征提取模式。")
 
+        vram_monitor = VRAMOverflowMonitor(self.device)
+        weakref.finalize(vram_monitor, vram_monitor.close)
+        _active_stage_key = [None]
+
         def _pcb(stage_name, progress, desc):
             if cancel_check is not None:
                 cancel_check()
+            stage_key = stage_name.value if hasattr(stage_name, "value") else str(stage_name)
+            if progress >= 100:
+                if _active_stage_key[0] == stage_key:
+                    vram_monitor.end_stage(stage_key)
+                    _active_stage_key[0] = None
+            elif _active_stage_key[0] != stage_key:
+                if _active_stage_key[0] is not None:
+                    vram_monitor.end_stage(_active_stage_key[0])
+                vram_monitor.begin_stage(stage_key)
+                _active_stage_key[0] = stage_key
             if progress_callback is not None:
                 progress_callback(stage_name, progress, desc)
 
@@ -1408,7 +1414,9 @@ class V2MInferenceEngine:
                 direct_pose_frames=int(observed.sum()),
                 unobserved_source_ranges=[[s+a,s+b] for a,b in intervals(~usable)],
             ))
+            _details(vram=vram_monitor.summary())
             _pcb(StageName.GENERATION, 100, "片段接续完成")
+            vram_monitor.close()
             return sub_dir
 
         # ==== Step 2: Camera ====
@@ -1663,6 +1671,7 @@ class V2MInferenceEngine:
                         print(f"  [sam] adaptive batch={batch['actual'] or batch['initial']}, "
                               f"{gpu_label}={batch.get('free_mib', '?')} MiB, "
                               f"driver headroom={batch.get('driver_free_mib', '?')} MiB, "
+                              f"overflow={batch.get('vram_overflow_mib', 0)} MiB, "
                               f"RAM available={batch['ram_free_mib']} MiB", flush=True)
 
                 if adaptive_batch:
@@ -1682,6 +1691,11 @@ class V2MInferenceEngine:
                             raise
                     else:
                         batch.update(free_mib=free // 1024 ** 2, total_mib=total // 1024 ** 2)
+                snap_before_sam = vram_monitor.sample()
+                for k in ("driver_budget_mib", "driver_usage_mib", "driver_headroom_mib",
+                          "non_local_mib"):
+                    if snap_before_sam.get(k) is not None:
+                        batch["driver_free_mib" if k == "driver_headroom_mib" else k] = snap_before_sam[k]
                 if not feature_cached:
                     _details(sam_batch=batch.copy())
                 print(f"  [sam] batch={batch['actual']}, requested={sam_chunk_size}", flush=True)
@@ -1714,12 +1728,23 @@ class V2MInferenceEngine:
                     raise ValueError("SAM hand boxes do not match the selected track")
                 np.save(hand_boxes_path, hand_boxes)
             if not feature_cached:
-                if adaptive_batch:
-                    _details(sam_batch=batch.copy())
+                sam_vram = vram_monitor.end_stage("feature_extract") if _active_stage_key[0] == "feature_extract" else vram_monitor.summary().get("stages", {}).get("feature_extract", {})
+                if _active_stage_key[0] == "feature_extract":
+                    _active_stage_key[0] = None
+                if sam_vram:
+                    batch["driver_budget_mib"] = sam_vram.get("driver_budget_mib")
+                    batch["driver_usage_mib"] = sam_vram.get("peak_driver_usage_mib")
+                    batch["vram_overflow_mib"] = max(batch.get("vram_overflow_mib", 0), sam_vram.get("peak_overflow_mib", 0))
+                    batch["peak_vram_overflow_mib"] = max(batch.get("peak_vram_overflow_mib", 0), sam_vram.get("peak_overflow_mib", 0))
+                    batch["vram_overflowed"] = bool(batch.get("vram_overflowed") or sam_vram.get("overflowed"))
+                    batch["non_local_mib"] = max(batch.get("non_local_mib", 0), sam_vram.get("peak_non_local_mib", 0))
+                    batch["shared_spill_mib"] = max(batch.get("shared_spill_mib", 0), sam_vram.get("peak_shared_spill_mib", 0))
+                _details(sam_batch=batch.copy(), vram=vram_monitor.summary())
                 torch.save(tokens, feat_pt_path)
                 with open(batch_path, "w", encoding="utf-8") as f:
                     json.dump(batch, f)
                 print(f"  [sam] saved -> {feat_pt_path}  (shape={tuple(tokens.shape)})")
+                print(vram_monitor.format_summary("feature_extract"), flush=True)
             _pcb(StageName.FEATURE_EXTRACT, 100, "SAM done")
 
         # ==== Step 4: Generation ====
@@ -1850,6 +1875,10 @@ class V2MInferenceEngine:
         else:
             _pcb(StageName.GENERATION, 100, "Generation complete")
 
+        vram_summary = vram_monitor.summary()
+        _details(vram=vram_summary)
+        print(vram_monitor.format_summary(), flush=True)
+        vram_monitor.close()
         self._activate_stage()
         return sub_dir
 

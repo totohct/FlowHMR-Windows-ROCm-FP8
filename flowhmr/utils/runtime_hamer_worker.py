@@ -98,6 +98,15 @@ def _load_model(device):
         module.to(device)
         module.eval()
     del state
+    if device.type == "cuda":
+        from flowhmr.hip_kernels import hip_fp8_enabled
+
+        if hip_fp8_enabled(device):
+            from flowhmr.hip_kernels.fp8_linear import convert_block_linears_to_fp8
+
+            blocks = getattr(backbone, "blocks", None)
+            if blocks is not None:
+                convert_block_linears_to_fp8(blocks, device)
     return backbone, head, cfg
 
 
@@ -169,7 +178,11 @@ def run(video, boxes_path, start, gpu, target, stride=1):
                 params, _, _ = head(features)
                 return params["hand_pose"].float().cpu().numpy()
 
-            prepared_size = batch_size = 8  # Hand crops, independent of the SAM frame batch.
+            prepared_size = batch_size = (
+                32
+                if device.type == "cuda" and torch.cuda.get_device_properties(device).total_memory >= 8 * (1024 ** 3)
+                else 8
+            )
 
             def infer_prepared(items):
                 nonlocal batch_size

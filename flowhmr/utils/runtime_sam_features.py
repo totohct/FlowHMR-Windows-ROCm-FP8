@@ -2,7 +2,9 @@ from contextlib import nullcontext
 import datetime
 import os
 import os.path as osp
+import queue
 import sys
+import threading
 import time
 import weakref
 from typing import Callable, List, Optional, Tuple, Union
@@ -17,7 +19,7 @@ from flowhmr.runtime_rocm import supports_bf16, uses_shared_memory
 
 from .runtime_capabilities import SAMMemoryError
 from .sam_batch import MIB, SAMBatchPlanner, memory_error_resource
-from .sam_feature_only import make_hand_skeleton
+from .sam_feature_only import make_body_sparse, make_hand_skeleton
 
 # Repo root + local sam_3d_body package path
 _repo_root = osp.normpath(osp.join(osp.dirname(__file__), "..", ".."))
@@ -125,6 +127,7 @@ class Sam3DTokenExtractor:
         self.cpu_backbone = cpu_backbone
         self._xpu_backbone = xpu_backbone
         self._hand_skeleton = make_hand_skeleton(estimator.model.head_pose_hand) if fast_features else None
+        self._body_sparse = make_body_sparse(estimator.model.head_pose) if fast_features else None
         self._capture_tokens = False
         self._body_tokens: List[torch.Tensor] = []
         self._hand_tokens: List[torch.Tensor] = []
@@ -279,6 +282,7 @@ class Sam3DTokenExtractor:
                 gpu_preprocess=gpu_preprocess, merge_hands=merge_hands,
                 hand_boxes_out=hand_boxes_out, hand_boxes_only=hand_boxes_only,
                 hand_indices=local, fast_features=self.fast_features, hand_skeleton=self._hand_skeleton,
+                body_sparse=self._body_sparse,
                 masks=batch_masks,
                 observations_out=observations_out,
             ))
@@ -422,131 +426,217 @@ class Sam3DTokenExtractor:
             frames = []
             eof = False
             last_logged = 0
+            steady_batch = 0
+            is_hip = getattr(torch.version, "hip", None) is not None
             can_split_hands = not (use_mask or _hand_boxes_only)
             row_bytes = 4 * (8 if _hand_boxes_only else 3072) + (32 if hand_boxes_out is not None else 0)
             if observations_out is not None:
                 row_bytes += 4 * (70*3 + 9)
-            while done < pbar_total:
-                first = start_frame + done
-                remaining = len(frames) if eof else pbar_total - done
-                if not remaining:
-                    break
 
-                def hand_crops(count):
-                    samples = hand_samples(first, count)
-                    hands = 0 if _hand_boxes_only else count if samples is None else len(samples)
-                    return hands if planner.low_memory else 2 * hands
+            decode_q: queue.Queue = queue.Queue(maxsize=2)
+            stop_decode = threading.Event()
+            decode_chunk = 8
 
-                count = min(batch_size, remaining)
-                if planner is not None:
-                    before = planner.before_batch()
-                    pending_output = (pbar_total - done) * row_bytes
-                    if sampled_frames is not None:
-                        pending_output += 8 * MIB  # Bounded interpolation workspace.
-                    try:
-                        count = planner.choose(before, remaining, pending_output, hand_crops)
-                    except SAMMemoryError as error:
-                        can_save_memory = error.resource == "vram" or planner.shared_gpu
-                        if not can_save_memory or planner.low_memory or not can_split_hands:
-                            raise
-                        planner.split_hands()
-                        count = planner.choose(before, remaining, pending_output, hand_crops)
-                    planner.begin()
-                    if batch_cb is not None and planner.info["actual"] is None:
-                        planner.record(count, before, succeeded=False)
-                        batch_cb(planner.info.copy())
+            def _decode_worker():
+                chunk = []
+                decoded = 0
                 try:
-                    while len(frames) < count:
+                    while not stop_decode.is_set() and decoded < pbar_total:
                         ok, frame_bgr = cap.read()
                         if not ok:
-                            eof = True
                             break
-                        frames.append(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+                        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
                         del frame_bgr
-                except (MemoryError, OSError, cv2.error) as error:
-                    if planner is not None and memory_error_resource(error) == "ram":
-                        raise SAMMemoryError("ram") from error
-                    raise
-                count = min(count, len(frames))
-                if not count:
-                    break
-                if planner is not None:
-                    planner.frame_bytes = max(planner.frame_bytes, frames[0].nbytes)
+                        chunk.append(rgb)
+                        decoded += 1
+                        if len(chunk) >= decode_chunk:
+                            while not stop_decode.is_set():
+                                try:
+                                    decode_q.put(("frames", chunk), timeout=0.1)
+                                    chunk = []
+                                    break
+                                except queue.Full:
+                                    continue
+                    if chunk and not stop_decode.is_set():
+                        while not stop_decode.is_set():
+                            try:
+                                decode_q.put(("frames", chunk), timeout=0.1)
+                                break
+                            except queue.Full:
+                                continue
+                    if not stop_decode.is_set():
+                        decode_q.put(("done", None), timeout=0.5)
+                except Exception as exc:
+                    with nullcontext():
+                        try:
+                            decode_q.put(("err", exc), timeout=0.5)
+                        except queue.Full:
+                            pass
 
-                stop = first + count
-                hand_boxes = [] if hand_boxes_out is not None else None
-                observations = [] if observations_out is not None else None
-                low_memory = planner is not None and planner.low_memory
-                failure = None
-                try:
-                    if use_mask:
-                        tokens = torch.stack([
-                            self.extract_frame(
-                                frame, bboxes=bbox_xyxy[index].reshape(1, 4).numpy(),
-                                cam_int=K_all[index].reshape(1, 3, 3), use_mask=True,
-                                bbox_thr=bbox_thr, nms_thr=nms_thr,
-                            )[0].to(torch.float32)
-                            for index, frame in enumerate(frames[:count], first)
-                        ])
-                    else:
-                        batch_masks = None
-                        if masks is not None:
-                            lo, hi = first - start_frame, stop - start_frame
-                            if lo < 0 or hi > len(masks):
-                                raise ValueError(
-                                    f"masks cover {len(masks)} frames but the SAM pass needs "
-                                    f"frames {first}-{stop - 1} from start {start_frame}")
-                            batch_masks = masks[lo:hi]
-                        tokens = self.extract_frames(
-                            frames[:count], bbox_xyxy[first:stop], K_all[first:stop],
-                            frame_batch_size=count,
-                            use_gpu_preprocess=False if low_memory else use_gpu_preprocess,
-                            hand_boxes_out=hand_boxes, hand_boxes_only=_hand_boxes_only,
-                            merge_hands=not low_memory,
-                            hand_indices=hand_samples(first, count),
-                            masks=batch_masks,
-                            observations_out=observations,
-                        )
-                    tokens = tokens if _hand_boxes_only else tokens[:, :token_dim]
-                    if output is None:
-                        output = tokens.new_empty((pbar_total, *tokens.shape[1:]))
-                    output[done:done + count].copy_(tokens)
-                    del tokens
-                except (MemoryError, OSError, RuntimeError, cv2.error) as error:
-                    failure = memory_error_resource(error) if planner is not None else None
-                    if failure is None:
+            decode_thread = threading.Thread(target=_decode_worker, daemon=True)
+            decode_thread.start()
+            try:
+                while done < pbar_total:
+                    first = start_frame + done
+                    remaining = len(frames) if eof else pbar_total - done
+                    if not remaining:
+                        break
+
+                    def hand_crops(count):
+                        samples = hand_samples(first, count)
+                        hands = 0 if _hand_boxes_only else count if samples is None else len(samples)
+                        return hands if planner.low_memory else 2 * hands
+
+                    count = min(batch_size, remaining)
+                    if planner is not None:
+                        before = planner.before_batch()
+                        pending_output = (pbar_total - done) * row_bytes
+                        if sampled_frames is not None:
+                            pending_output += 8 * MIB  # Bounded interpolation workspace.
+                        try:
+                            count = planner.choose(before, remaining, pending_output, hand_crops)
+                        except SAMMemoryError as error:
+                            can_save_memory = error.resource == "vram" or planner.shared_gpu
+                            if not can_save_memory or planner.low_memory or not can_split_hands:
+                                raise
+                            planner.split_hands()
+                            count = planner.choose(before, remaining, pending_output, hand_crops)
+                        planner.begin()
+                        if batch_cb is not None and planner.info["actual"] is None:
+                            planner.record(count, before, succeeded=False)
+                            batch_cb(planner.info.copy())
+                    try:
+                        while len(frames) < count and not eof:
+                            kind, payload = decode_q.get()
+                            if kind == "frames":
+                                frames.extend(payload)
+                            elif kind == "done":
+                                eof = True
+                            elif kind == "err":
+                                raise payload
+                    except (MemoryError, OSError, cv2.error) as error:
+                        if planner is not None and memory_error_resource(error) == "ram":
+                            raise SAMMemoryError("ram") from error
                         raise
-                    if count == 1 and (failure == "ram" or low_memory or not can_split_hands):
-                        raise SAMMemoryError(failure) from error
-                if failure:
-                    # Retry the same decoded frames after the failed tensors have unwound.
-                    self._body_tokens.clear()
-                    self._hand_tokens.clear()
-                    planner.retry(count, failure)
-                    continue
-                if planner is not None:
-                    planner.observe(before, planner.snapshot(), count, hand_crops(count))
-                    planner.record(count, before, succeeded=True)
-                    if batch_cb is not None:
-                        batch_cb(planner.info.copy())
-                if hand_boxes is not None:
-                    hand_boxes_out.extend(hand_boxes)
-                if observations is not None:
-                    observations_out.extend(observations)
-                del frames[:count]
-                done += count
-                _call_progress(progress_cb, "sam", done, pbar_total, "sam: running")
-                if done - last_logged >= 10 or done == pbar_total:
-                    last_logged = done
-                    elapsed = time.time() - t_start
-                    fps = done / elapsed if elapsed > 0 else 0
-                    eta = (pbar_total - done) / fps if fps > 0 else 0
-                    now_str = datetime.datetime.now().strftime("%H:%M:%S")
-                    print(
-                        f"    [{now_str}] SAM extract: {done}/{pbar_total} "
-                        f"({100 * done / pbar_total:.1f}%) "
-                        f"| {elapsed:.1f}s elapsed, {fps:.2f} fps, ETA {eta:.1f}s"
-                    )
+                    count = min(count, len(frames))
+                    if not count:
+                        break
+                    if planner is not None:
+                        planner.frame_bytes = max(planner.frame_bytes, frames[0].nbytes)
+
+                    stop = first + count
+                    hand_boxes = [] if hand_boxes_out is not None else None
+                    observations = [] if observations_out is not None else None
+                    low_memory = planner is not None and planner.low_memory
+                    failure = None
+                    try:
+                        if use_mask:
+                            tokens = torch.stack([
+                                self.extract_frame(
+                                    frame, bboxes=bbox_xyxy[index].reshape(1, 4).numpy(),
+                                    cam_int=K_all[index].reshape(1, 3, 3), use_mask=True,
+                                    bbox_thr=bbox_thr, nms_thr=nms_thr,
+                                )[0].to(torch.float32)
+                                for index, frame in enumerate(frames[:count], first)
+                            ])
+                        else:
+                            batch_masks = None
+                            if masks is not None:
+                                lo, hi = first - start_frame, stop - start_frame
+                                if lo < 0 or hi > len(masks):
+                                    raise ValueError(
+                                        f"masks cover {len(masks)} frames but the SAM pass needs "
+                                        f"frames {first}-{stop - 1} from start {start_frame}")
+                                batch_masks = masks[lo:hi]
+                            is_tail = (eof or done + count >= pbar_total)
+                            can_pad_tail = (
+                                is_hip and is_tail and masks is None and not _hand_boxes_only
+                                and steady_batch > 0 and 0 < count < steady_batch
+                                and (planner is None or planner.last_good >= steady_batch)
+                            )
+                            if can_pad_tail:
+                                pad = steady_batch - count
+                                run_frames = list(frames[:count]) + [frames[count - 1]] * pad
+                                run_boxes = torch.cat(
+                                    (bbox_xyxy[first:stop], bbox_xyxy[stop - 1 : stop].expand(pad, -1)),
+                                    dim=0,
+                                )
+                                run_cams = torch.cat(
+                                    (K_all[first:stop], K_all[stop - 1 : stop].expand(pad, -1, -1)),
+                                    dim=0,
+                                )
+                                run_batch = steady_batch
+                            else:
+                                run_frames = frames[:count]
+                                run_boxes = bbox_xyxy[first:stop]
+                                run_cams = K_all[first:stop]
+                                run_batch = count
+                            hand_idx = hand_samples(first, count)
+                            hand_count = run_batch if hand_idx is None else len(hand_idx)
+                            tokens = self.extract_frames(
+                                run_frames, run_boxes, run_cams,
+                                frame_batch_size=run_batch,
+                                use_gpu_preprocess=False if low_memory else use_gpu_preprocess,
+                                hand_boxes_out=hand_boxes, hand_boxes_only=_hand_boxes_only,
+                                merge_hands=(not low_memory and not (is_hip and 2 * hand_count > 16)),
+                                hand_indices=hand_idx,
+                                masks=batch_masks,
+                                observations_out=observations,
+                            )
+                            if can_pad_tail:
+                                tokens = tokens[:count]
+                                if hand_boxes is not None:
+                                    hand_boxes = [hb[:count] for hb in hand_boxes]
+                                if observations is not None:
+                                    observations = [
+                                        {k: v[:count] for k, v in obs.items()}
+                                        for obs in observations
+                                    ]
+                        tokens = tokens if _hand_boxes_only else tokens[:, :token_dim]
+                        if output is None:
+                            output = tokens.new_empty((pbar_total, *tokens.shape[1:]))
+                        output[done:done + count].copy_(tokens)
+                        del tokens
+                    except (MemoryError, OSError, RuntimeError, cv2.error) as error:
+                        failure = memory_error_resource(error) if planner is not None else None
+                        if failure is None:
+                            raise
+                        if count == 1 and (failure == "ram" or low_memory or not can_split_hands):
+                            raise SAMMemoryError(failure) from error
+                    if failure:
+                        # Retry the same decoded frames after the failed tensors have unwound.
+                        self._body_tokens.clear()
+                        self._hand_tokens.clear()
+                        planner.retry(count, failure)
+                        continue
+                    if not (eof or done + count >= pbar_total):
+                        steady_batch = max(steady_batch, count)
+                    if planner is not None:
+                        planner.observe(before, planner.snapshot(), count, hand_crops(count))
+                        planner.record(count, before, succeeded=True)
+                        if batch_cb is not None:
+                            batch_cb(planner.info.copy())
+                    if hand_boxes is not None:
+                        hand_boxes_out.extend(hand_boxes)
+                    if observations is not None:
+                        observations_out.extend(observations)
+                    del frames[:count]
+                    done += count
+                    _call_progress(progress_cb, "sam", done, pbar_total, "sam: running")
+                    if done - last_logged >= 10 or done == pbar_total:
+                        last_logged = done
+                        elapsed = time.time() - t_start
+                        fps = done / elapsed if elapsed > 0 else 0
+                        eta = (pbar_total - done) / fps if fps > 0 else 0
+                        now_str = datetime.datetime.now().strftime("%H:%M:%S")
+                        print(
+                            f"    [{now_str}] SAM extract: {done}/{pbar_total} "
+                            f"({100 * done / pbar_total:.1f}%) "
+                            f"| {elapsed:.1f}s elapsed, {fps:.2f} fps, ETA {eta:.1f}s"
+                        )
+            finally:
+                stop_decode.set()
+                decode_thread.join(timeout=2.0)
         finally:
             cap.release()
             if planner is not None:
@@ -751,6 +841,7 @@ def build_sam3d_extractor(device: torch.device, *, frame_batch_size=16,
         device=load_device if load_device is not None else device,
     )
     xpu_backbone = None
+    fp8_enabled = False
     if xpu_backbone_device is not None:
         from .sam_xpu_backbone import XPUSAMBackbone
 
@@ -759,7 +850,17 @@ def build_sam3d_extractor(device: torch.device, *, frame_batch_size=16,
         # Leave CPU crop inputs in FP32 until the encoder converts them once.
         sam_model.backbone_dtype = torch.float32
     else:
-        _select_backbone_precision(sam_model, device)
+        from flowhmr.hip_kernels import hip_fp8_enabled
+
+        if not cpu_backbone and not compile_backbone and hip_fp8_enabled(device):
+            from flowhmr.hip_kernels.fp8_dinov3 import apply_fp8_dinov3
+
+            target_dev = torch.device(load_device) if load_device is not None else device
+            fp8_enabled = apply_fp8_dinov3(sam_model, target_dev)
+            if fp8_enabled:
+                print(f" [sam3d] {device}: using native FP8 + HIP kernels for the SAM backbone", flush=True)
+        if not fp8_enabled:
+            _select_backbone_precision(sam_model, device)
     if cpu_backbone:
         from .sam_cpu_backbone import CPUSAMBackbone
 
@@ -771,7 +872,7 @@ def build_sam3d_extractor(device: torch.device, *, frame_batch_size=16,
     return Sam3DTokenExtractor(estimator, frame_batch_size=frame_batch_size,
                                use_gpu_preprocess=use_gpu_preprocess and device.type == "cuda",
                                hand_stride=hand_stride, hand_seed=hand_seed,
-                               fast_features=device.type == "cpu" or uses_shared_memory(torch, device),
+                               fast_features=True,
                                cpu_backbone=cpu_backbone, xpu_backbone=xpu_backbone)
 
 

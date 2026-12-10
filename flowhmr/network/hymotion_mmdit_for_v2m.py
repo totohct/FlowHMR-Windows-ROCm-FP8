@@ -460,6 +460,7 @@ class HunyuanMotionMMDiT(nn.Module):
         x_mask_temporal: Tensor,
         ctxt_mask_temporal: Tensor,
         cond_mask_prob: float = 0.0,
+        ode_cache: Optional[dict] = None,
         **kwargs,
     ) -> Tensor:
         device = get_module_device(self)
@@ -484,30 +485,153 @@ class HunyuanMotionMMDiT(nn.Module):
         vtxt_feat = self.vtxt_encoder(vtxt_input.float())
         adapter = timestep_feat + vtxt_feat
 
-        if isinstance(self.ctxt_encoder, nn.ModuleDict):
-            assert isinstance(ctxt_input, dict), f"ctxt_input must be a dict, got {type(ctxt_input)}"
-            ctxt_feat = 0
-            for key in self.ctxt_encoder.keys():
-                try:
-                    ctxt_feat += self.ctxt_encoder[key](ctxt_input[key])
-                except:
-                    raise ValueError(f"Invalid ctxt_input: {key}:{ctxt_input[key].shape}")
+        cache = ode_cache if (ode_cache is not None and not self.training) else None
+        bsz = x.shape[0]
+        motion_len = motion_feat.shape[1]
+        mask_dtype = motion_feat.dtype
+        cache_key = (bsz, motion_len, str(mask_dtype), str(device))
+
+        if cache is not None and cache.get("key") == cache_key:
+            ctxt_feat = cache["ctxt_feat_pre"]
+            seq_key_padding_mask = cache["seq_key_padding_mask"]
+            ctxt_key_padding_mask = cache["ctxt_key_padding_mask"]
+            use_query_batched = cache["use_query_batched"]
+            attention_plan = cache["attention_plan"]
+            seq_mask = cache["seq_mask"]
+            attn_mask_double = cache["attn_mask_double"]
+            attn_mask_single = cache["attn_mask_single"]
+            text_len = ctxt_feat.shape[1]
+            total_len = motion_len + text_len
+            tm_in_seq_mask = (self.mask_mode == "narrowband_v2m")
         else:
-            assert isinstance(ctxt_input, Tensor), f"ctxt_input must be a Tensor, got {type(ctxt_input)}"
-            seq_text = ctxt_input.shape[1]
-            ctxt_feat = self.ctxt_encoder(ctxt_input.float())
-        assert isinstance(ctxt_feat, Tensor), f"ctxt_feat must be a Tensor, got {type(ctxt_feat)}"
+            if isinstance(self.ctxt_encoder, nn.ModuleDict):
+                assert isinstance(ctxt_input, dict), f"ctxt_input must be a dict, got {type(ctxt_input)}"
+                ctxt_feat = 0
+                for key in self.ctxt_encoder.keys():
+                    try:
+                        ctxt_feat += self.ctxt_encoder[key](ctxt_input[key])
+                    except:
+                        raise ValueError(f"Invalid ctxt_input: {key}:{ctxt_input[key].shape}")
+            else:
+                assert isinstance(ctxt_input, Tensor), f"ctxt_input must be a Tensor, got {type(ctxt_input)}"
+                seq_text = ctxt_input.shape[1]
+                ctxt_feat = self.ctxt_encoder(ctxt_input.float())
+            assert isinstance(ctxt_feat, Tensor), f"ctxt_feat must be a Tensor, got {type(ctxt_feat)}"
 
-        motion_key_padding_mask = self._canonical_mask(x_mask_temporal).to(device)
-        ctxt_key_padding_mask = self._canonical_mask(ctxt_mask_temporal).to(device)
-        seq_key_padding_mask = torch.cat((motion_key_padding_mask, ctxt_key_padding_mask), dim=1)
+            motion_key_padding_mask = self._canonical_mask(x_mask_temporal).to(device)
+            ctxt_key_padding_mask = self._canonical_mask(ctxt_mask_temporal).to(device)
+            seq_key_padding_mask = torch.cat((motion_key_padding_mask, ctxt_key_padding_mask), dim=1)
 
-        use_query_batched = (
-            not self.training and self.mask_mode == "narrowband_v2m" and (
-                self.attention_backend == "query_batched"
-                or (self.attention_backend == "auto" and x.shape[1] > LONG_MOTION_EXPERIMENTAL_THRESHOLD)
+            use_query_batched = (
+                not self.training and self.mask_mode == "narrowband_v2m" and (
+                    self.attention_backend == "query_batched"
+                    or (self.attention_backend == "auto" and x.shape[1] > LONG_MOTION_EXPERIMENTAL_THRESHOLD)
+                )
             )
-        )
+            attention_plan = None
+            if use_query_batched:
+                tt_length = self.narrowband_tt_length if self.narrowband_tt_length is not None else self.narrowband_v2m_length
+                attention_plan = build_local_attention_plan(
+                    motion_feat.shape[1], ctxt_feat.shape[1], chunk_size=self.attention_query_chunk_size,
+                    mm_window=int(round(self.narrowband_length)),
+                    mc_window=int(round(self.narrowband_v2m_length)) if self.narrowband_v2m_length > 0 else None,
+                    cm_window=(-1 if self.narrowband_tm_length == 0 else
+                               int(round(self.narrowband_tm_length)) if self.narrowband_tm_length > 0 else None),
+                    cc_window=int(round(tt_length)) if tt_length > 0 else None,
+                    key_padding_mask=torch.isneginf(seq_key_padding_mask), device=device,
+                )
+                seq_mask = None
+            elif self.mask_mode is None:
+                seq_mask = None
+            elif self.mask_mode == "causal":
+                seq_mask = torch.triu(
+                    torch.full((motion_len, motion_len), float("-inf"), device=device),
+                    diagonal=1,
+                )
+            elif self.mask_mode == "narrowband":
+                window = int(round(self.narrowband_length))
+                idx = torch.arange(motion_len, device=device)
+                dist = (idx[None, :] - idx[:, None]).abs()
+                band = dist <= window
+                seq_mask = torch.full((motion_len, motion_len), float("-inf"), device=device)
+                seq_mask = seq_mask.masked_fill(band, 0.0)
+            elif self.mask_mode == "narrowband_v2m":
+                mm_window = int(round(self.narrowband_length))
+                mm_idx = torch.arange(motion_len, device=device)
+                mm_dist = (mm_idx[None, :] - mm_idx[:, None]).abs()
+                mm_band = mm_dist <= mm_window
+                mm_mask = torch.full((motion_len, motion_len), float("-inf"), device=device)
+                mm_mask = mm_mask.masked_fill(mm_band, 0.0)
+
+                condition_len = ctxt_feat.shape[1]
+                mc_window = (
+                    int(round(self.narrowband_v2m_length))
+                    if self.narrowband_v2m_length > 0
+                    else max(motion_len, condition_len)
+                )
+                condition_idx = torch.arange(condition_len, device=device)
+                mc_dist = (mm_idx[:, None] - condition_idx[None, :]).abs()
+                mc_band = mc_dist <= mc_window
+                mc_mask = torch.full((motion_len, condition_len), float("-inf"), device=device)
+                mc_mask = mc_mask.masked_fill(mc_band, 0.0)
+
+                if self.narrowband_tm_length == 0:
+                    cm_mask = torch.full((condition_len, motion_len), float("-inf"), device=device)
+                else:
+                    tm_window = int(round(self.narrowband_tm_length)) if self.narrowband_tm_length > 0 else max(motion_len, condition_len)
+                    tm_dist = (condition_idx[:, None] - mm_idx[None, :]).abs()
+                    tm_band = tm_dist <= tm_window
+                    cm_mask = torch.full((condition_len, motion_len), float("-inf"), device=device)
+                    cm_mask = cm_mask.masked_fill(tm_band, 0.0)
+
+                tt_length = self.narrowband_tt_length if self.narrowband_tt_length is not None else self.narrowband_v2m_length
+                cc_window = int(round(tt_length)) if tt_length > 0 else condition_len
+                cc_dist = (condition_idx[None, :] - condition_idx[:, None]).abs()
+                cc_band = cc_dist <= cc_window
+                cc_mask = torch.full((condition_len, condition_len), float("-inf"), device=device)
+                cc_mask = cc_mask.masked_fill(cc_band, 0.0)
+
+                seq_mask = torch.cat([mm_mask, mc_mask], dim=1)
+                seq_mask = torch.cat([seq_mask, torch.cat([cm_mask, cc_mask], dim=1)], dim=0)
+            else:
+                raise ValueError(f"Unsupported mask mode: {self.mask_mode}")
+
+            text_len = ctxt_feat.shape[1]
+            total_len = motion_len + text_len
+            tm_in_seq_mask = (self.mask_mode == "narrowband_v2m")
+            attn_mask_double = None if attention_plan is not None else self._build_dmm_attn_mask_shared(
+                bsz=bsz,
+                motion_len=motion_len,
+                text_len=text_len,
+                dtype=mask_dtype,
+                key_padding_mask=seq_key_padding_mask,
+                attn_mask=seq_mask,
+                device=device,
+                disable_tm=not tm_in_seq_mask,
+            )
+            attn_mask_single = None if attention_plan is not None else self._build_smm_attn_mask_shared(
+                bsz=bsz,
+                split_len=motion_len,
+                total_len=total_len,
+                dtype=mask_dtype,
+                key_padding_mask=seq_key_padding_mask,
+                attn_mask=seq_mask,
+                device=device,
+                disable_tm=not tm_in_seq_mask,
+            )
+            if cache is not None:
+                cache.update({
+                    "key": cache_key,
+                    "ctxt_feat_pre": ctxt_feat,
+                    "seq_key_padding_mask": seq_key_padding_mask,
+                    "ctxt_key_padding_mask": ctxt_key_padding_mask,
+                    "use_query_batched": use_query_batched,
+                    "attention_plan": attention_plan,
+                    "seq_mask": seq_mask,
+                    "attn_mask_double": attn_mask_double,
+                    "attn_mask_single": attn_mask_single,
+                })
+
         if hasattr(self, "text_refiner"):
             refiner_kwargs = {}
             if use_query_batched and isinstance(self.text_refiner, SingleTokenRefiner):
@@ -515,101 +639,6 @@ class HunyuanMotionMMDiT(nn.Module):
             ctxt_feat = self.text_refiner(
                 x=ctxt_feat, t=timesteps, mask=(ctxt_key_padding_mask == 0).to(device), **refiner_kwargs
             )
-
-        attention_plan = None
-        if use_query_batched:
-            tt_length = self.narrowband_tt_length if self.narrowband_tt_length is not None else self.narrowband_v2m_length
-            attention_plan = build_local_attention_plan(
-                motion_feat.shape[1], ctxt_feat.shape[1], chunk_size=self.attention_query_chunk_size,
-                mm_window=int(round(self.narrowband_length)),
-                mc_window=int(round(self.narrowband_v2m_length)) if self.narrowband_v2m_length > 0 else None,
-                cm_window=(-1 if self.narrowband_tm_length == 0 else
-                           int(round(self.narrowband_tm_length)) if self.narrowband_tm_length > 0 else None),
-                cc_window=int(round(tt_length)) if tt_length > 0 else None,
-                key_padding_mask=torch.isneginf(seq_key_padding_mask), device=device,
-            )
-            seq_mask = None
-        elif self.mask_mode is None:
-            seq_mask = None
-        elif self.mask_mode == "causal":
-            motion_len = motion_feat.shape[1]
-            seq_mask = torch.triu(
-                torch.full((motion_len, motion_len), float("-inf"), device=device),
-                diagonal=1,
-            )
-        elif self.mask_mode == "narrowband":
-            window = int(round(self.narrowband_length))
-            motion_len = motion_feat.shape[1]
-            idx = torch.arange(motion_len, device=device)
-            dist = (idx[None, :] - idx[:, None]).abs()
-            band = dist <= window
-            seq_mask = torch.full((motion_len, motion_len), float("-inf"), device=device)
-            seq_mask = seq_mask.masked_fill(band, 0.0)
-        elif self.mask_mode == "narrowband_v2m":
-            # motion-motion narrowband mask
-            mm_window = int(round(self.narrowband_length))
-            motion_len = motion_feat.shape[1]
-            mm_idx = torch.arange(motion_len, device=device)
-            mm_dist = (mm_idx[None, :] - mm_idx[:, None]).abs()
-            mm_band = mm_dist <= mm_window
-            mm_mask = torch.full((motion_len, motion_len), float("-inf"), device=device)
-            mm_mask = mm_mask.masked_fill(mm_band, 0.0)
-
-            # motion-video narrowband mask
-            condition_len = ctxt_feat.shape[1]
-            mc_window = (
-                int(round(self.narrowband_v2m_length))
-                if self.narrowband_v2m_length > 0
-                else max(motion_len, condition_len)
-            )
-            condition_idx = torch.arange(condition_len, device=device)
-            mc_dist = (mm_idx[:, None] - condition_idx[None, :]).abs()
-            mc_band = mc_dist <= mc_window
-            mc_mask = torch.full((motion_len, condition_len), float("-inf"), device=device)
-            mc_mask = mc_mask.masked_fill(mc_band, 0.0)
-
-            # T→M mask: 0=disabled, -1=full window, >0=window size in frames
-            if self.narrowband_tm_length == 0:
-                cm_mask = torch.full((condition_len, motion_len), float("-inf"), device=device)
-            else:
-                tm_window = int(round(self.narrowband_tm_length)) if self.narrowband_tm_length > 0 else max(motion_len, condition_len)
-                tm_dist = (condition_idx[:, None] - mm_idx[None, :]).abs()
-                tm_band = tm_dist <= tm_window
-                cm_mask = torch.full((condition_len, motion_len), float("-inf"), device=device)
-                cm_mask = cm_mask.masked_fill(tm_band, 0.0)
-
-            # T→T narrowband mask (independent or follows narrowband_v2m_length)
-            tt_length = self.narrowband_tt_length if self.narrowband_tt_length is not None else self.narrowband_v2m_length
-            cc_window = int(round(tt_length)) if tt_length > 0 else condition_len
-            cc_dist = (condition_idx[None, :] - condition_idx[:, None]).abs()
-            cc_band = cc_dist <= cc_window
-            cc_mask = torch.full((condition_len, condition_len), float("-inf"), device=device)
-            cc_mask = cc_mask.masked_fill(cc_band, 0.0)
-
-            # merge to a complete attention mask
-            seq_mask = torch.cat([mm_mask, mc_mask], dim=1)
-            seq_mask = torch.cat([seq_mask, torch.cat([cm_mask, cc_mask], dim=1)], dim=0)
-        else:
-            raise ValueError(f"Unsupported mask mode: {self.mask_mode}")
-
-        # precompute shared attention masks (broadcastable over heads)
-        bsz = x.shape[0]
-        motion_len = motion_feat.shape[1]
-        text_len = ctxt_feat.shape[1]
-        total_len = motion_len + text_len
-        mask_dtype = motion_feat.dtype
-        # narrowband_v2m mode handles T→M in seq_mask; other modes need _build to disable it
-        tm_in_seq_mask = (self.mask_mode == "narrowband_v2m")
-        attn_mask_double = None if attention_plan is not None else self._build_dmm_attn_mask_shared(
-            bsz=bsz,
-            motion_len=motion_len,
-            text_len=text_len,
-            dtype=mask_dtype,
-            key_padding_mask=seq_key_padding_mask,
-            attn_mask=seq_mask,
-            device=device,
-            disable_tm=not tm_in_seq_mask,
-        )
         for i_layer, mod in enumerate(self.double_blocks):
             if self.gradient_checkpointing and self.training:
                 motion_feat, ctxt_feat = torch.utils.checkpoint.checkpoint(
@@ -631,16 +660,6 @@ class HunyuanMotionMMDiT(nn.Module):
         # precompute shared attention masks for single stream blocks too
         split_len = motion_feat.shape[1]
         x = torch.cat((motion_feat, ctxt_feat), 1)
-        attn_mask_single = None if attention_plan is not None else self._build_smm_attn_mask_shared(
-            bsz=bsz,
-            split_len=split_len,
-            total_len=total_len,
-            dtype=mask_dtype,
-            key_padding_mask=seq_key_padding_mask,
-            attn_mask=seq_mask,
-            device=device,
-            disable_tm=not tm_in_seq_mask,
-        )
         for i_layer, mod in enumerate(self.single_blocks):
             if self.gradient_checkpointing and self.training:
                 x = torch.utils.checkpoint.checkpoint(
