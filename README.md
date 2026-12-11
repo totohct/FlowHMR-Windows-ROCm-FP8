@@ -16,6 +16,26 @@
 - **实测参考（RX 9070 XT / `gfx1201`，ROCm 7.14 Windows，`example.mp4` 151 帧，`sam_chunk_size=16`，固定机位）**：热启动总耗时 **`45.76 s` → `10.93 s`**（约 **4.19×**），SAM 特征提取 **`36.50 s` (`4.14 fps`) → `10.39 s` (`14.54 fps`)**，`0 MiB` 显存溢出；精度对比原版基线 `cos_body = 0.999917`、`cos_hand = 0.987967`、`MPJPE_22 = 4.613 mm`。
 - **兼容回退开关**：可随时通过环境变量 `FLOWHMR_FP8=0`（关闭 FP8）、`FLOWHMR_FLASH_ATTN=0`（回退 PyTorch SDPA）或 `FLOWHMR_HIP_KERNELS=0`（关闭自定义 HIP 内核）回退原版行为。
 
+### 本分支安装指南
+
+**方式 A：基于原版 Windows 便携包使用（推荐，免配置 Python/C++ 环境）**
+
+1. 从原作者页面下载并完整解压 [FlowHMR-Windows.zip](https://github.com/xiaoerofficial021-collab/FlowHMR-Windows/releases/latest/download/FlowHMR-Windows.zip)。
+2. 克隆本仓库或下载本分支 [Release 源码包](https://github.com/totohct/FlowHMR-Windows-ROCm-FP8/releases/latest)，将本分支中的 `flowhmr/` 与 `tools/` 文件夹覆盖到已解压的 `FlowHMR` 根目录（无需重新编译 `hipcc` 或安装额外依赖）。
+3. 双击 `FlowHMR.exe`，在右上角 **运行环境** 中下载并启用 **ROCm 7.14（如 RX 9070 XT 对应的 `rocm714-gfx1201`）**，在 **模型** 中完成模型下载后即可运行；首次推理会自动编译并缓存 `.hsaco` 内核到 `.cache/hip-kernels/`。
+4. 注意：当前本分支仅发布源码，暂勿在覆盖后的目录中使用内置「检查更新」自动覆盖更新，以免被原版文件替换。
+
+**方式 B：从源码运行 Web / CLI（开发者模式）**
+
+```powershell
+git clone https://github.com/totohct/FlowHMR-Windows-ROCm-FP8.git
+cd FlowHMR-Windows-ROCm-FP8
+# 若已有便携版 runtime/，可直接使用自带解释器；否则需自行准备 Python 3.10 + ROCm 7.14 PyTorch 环境
+.\runtime\python.exe tools/web/server.py
+```
+
+如需关闭加速进行对比或排查：`set FLOWHMR_FP8=0`（CMD）或 `$env:FLOWHMR_FP8='0'`（PowerShell）。
+
 ## v0.4.3 更新
 
 - **手指校正预览。** 切换到另一根已绑定的手指关节后，蒙皮和骨架仍显示之前的调整。
